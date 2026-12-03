@@ -84,7 +84,7 @@ import java.util.stream.Stream;
  * that received one is a dependent of it, which recreating it would destroy along with its watches.</p>
  *
  * @author graemerocher
- * @since 5.2.0
+ * @since 5.3.0
  */
 @Internal
 @Context
