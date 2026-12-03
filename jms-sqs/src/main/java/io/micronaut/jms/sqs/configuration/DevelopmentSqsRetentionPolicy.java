@@ -76,7 +76,7 @@ import static io.micronaut.jms.sqs.configuration.properties.SqsConfigurationProp
  * message.</p>
  *
  * @author graemerocher
- * @since 5.2.0
+ * @since 5.3.0
  */
 @Internal
 @Singleton

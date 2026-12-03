@@ -42,7 +42,7 @@ import java.util.function.Predicate;
  * <p>Read once, from the definitions of the context, as the context stops for a restart.</p>
  *
  * @author graemerocher
- * @since 5.2.0
+ * @since 5.3.0
  */
 @Internal
 final class ApplicationListeners {

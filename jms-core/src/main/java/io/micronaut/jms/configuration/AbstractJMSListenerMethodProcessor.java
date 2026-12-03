@@ -117,7 +117,7 @@ public abstract class AbstractJMSListenerMethodProcessor<T extends Annotation>
      *
      * @param executor The executor this processor created
      * @return The executor
-     * @since 5.2.0
+     * @since 5.3.0
      */
     protected final ExecutorService created(ExecutorService executor) {
         createdExecutors.add(executor);
@@ -129,7 +129,7 @@ public abstract class AbstractJMSListenerMethodProcessor<T extends Annotation>
      * down: their threads would otherwise outlive the context. The executors finish the messages they were given. An
      * executor found as a bean is left to its context.
      *
-     * @since 5.2.0
+     * @since 5.3.0
      */
     @PreDestroy
     protected void shutdownCreatedExecutors() {
