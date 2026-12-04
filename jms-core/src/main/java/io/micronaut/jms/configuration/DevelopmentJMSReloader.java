@@ -145,8 +145,24 @@ final class DevelopmentJMSReloader {
             restartListeners(true, List.of(), "a reload retired a classloader");
             return;
         }
-        boolean registries = false;
         List<String> listeners = new ArrayList<>();
+        boolean classesTouchRegistries = collectChangedClasses(change, listeners);
+        boolean definitionsTouchRegistries = collectChangedDefinitions(change, listeners);
+        boolean registries = classesTouchRegistries || definitionsTouchRegistries;
+        if (registries || !listeners.isEmpty()) {
+            restartListeners(registries, listeners, registries ? "a serializer, a deserializer or a listener handler changed" : listeners + " changed");
+        }
+    }
+
+    /**
+     * Adds the changed classes that are listeners, as the new classloader defines them.
+     *
+     * @param change The change
+     * @param listeners The listener classes, added to
+     * @return Whether a changed class is one the registries are built from
+     */
+    private static boolean collectChangedClasses(ClassChangeEvent change, List<String> listeners) {
+        boolean registries = false;
         for (ClassChange classChange : change.changes()) {
             String className = classChange.className();
             Class<?> type = load(className, change.newLoader());
@@ -157,7 +173,19 @@ final class DevelopmentJMSReloader {
                 registries = true;
             }
         }
-        // what the beans were as the context was compiled: a change applied in place leaves the definitions as they were
+        return registries;
+    }
+
+    /**
+     * Adds the listeners among the definitions the change touches, as the beans were when the context was compiled: a
+     * change applied in place leaves the definitions as they were.
+     *
+     * @param change The change
+     * @param listeners The listener classes, added to
+     * @return Whether a definition the change touches is one the registries are built from
+     */
+    private boolean collectChangedDefinitions(ClassChangeEvent change, List<String> listeners) {
+        boolean registries = false;
         for (BeanDefinition<?> definition : changedDefinitions(change)) {
             String beanType = definition.getBeanType().getName();
             if (declares(definition, LISTENER_STEREOTYPES) && !listeners.contains(beanType)) {
@@ -167,9 +195,7 @@ final class DevelopmentJMSReloader {
                 registries = true;
             }
         }
-        if (registries || !listeners.isEmpty()) {
-            restartListeners(registries, listeners, registries ? "a serializer, a deserializer or a listener handler changed" : listeners + " changed");
-        }
+        return registries;
     }
 
     private static Class<?> load(String className, ClassLoader loader) {
@@ -292,19 +318,10 @@ final class DevelopmentJMSReloader {
             add(beans, registration.bean());
         }
         if (!listeners.isEmpty()) {
-            Set<String> names = new HashSet<>(listeners);
-            for (BeanRegistration<?> registration : beanContext.getActiveBeanRegistrations(LISTENERS)) {
-                if (names.contains(registration.getBeanDefinition().getBeanType().getName())) {
-                    add(beans, registration.bean());
-                }
-            }
+            addListenerBeans(beans, listeners);
         }
         if (registries) {
-            for (Class<?> type : REGISTRIES) {
-                for (BeanRegistration<?> registration : beanContext.getActiveBeanRegistrations(type)) {
-                    add(beans, registration.bean());
-                }
-            }
+            addRegistryBeans(beans);
         }
         boolean processors = false;
         for (BeanRegistration<AbstractJMSListenerMethodProcessor> registration : beanContext.getActiveBeanRegistrations(AbstractJMSListenerMethodProcessor.class)) {
@@ -319,6 +336,34 @@ final class DevelopmentJMSReloader {
             // false for a bean destroyed with one recreated before it, and for all of them in a context that does
             // not track bean dependencies: they are kept, and the listeners keep running until a restart
             context.recreate(bean);
+        }
+    }
+
+    /**
+     * Takes the listener beans of the changed listener classes.
+     *
+     * @param beans The beans to recreate, added to
+     * @param listeners The listener classes that changed
+     */
+    private void addListenerBeans(List<Object> beans, List<String> listeners) {
+        Set<String> names = new HashSet<>(listeners);
+        for (BeanRegistration<?> registration : beanContext.getActiveBeanRegistrations(LISTENERS)) {
+            if (names.contains(registration.getBeanDefinition().getBeanType().getName())) {
+                add(beans, registration.bean());
+            }
+        }
+    }
+
+    /**
+     * Takes the default serializer and the binder registry.
+     *
+     * @param beans The beans to recreate, added to
+     */
+    private void addRegistryBeans(List<Object> beans) {
+        for (Class<?> type : REGISTRIES) {
+            for (BeanRegistration<?> registration : beanContext.getActiveBeanRegistrations(type)) {
+                add(beans, registration.bean());
+            }
         }
     }
 
