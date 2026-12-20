@@ -907,15 +907,16 @@ public class JMSListenerRegistry {
 
         @Override
         public void onException(JMSException exception) {
-            try {
-                ExceptionListener forwarded = previous.get();
-                if (forwarded != null) {
-                    forwarded.onException(exception);
-                }
-            } finally {
-                checkSessions(exception);
-                // read after the listeners of this connection: one that a hand-over took is in either
-                handOvers.forEach(handOver -> handOver.keep(exception));
+            // before the exception listener set before, which may take as long as it likes: a hand-over meanwhile
+            // would take the listeners of this connection before they hear of the error. The hand-overs are read after
+            // the listeners, so that a listener a hand-over took is in either
+            checkSessions(exception);
+            for (HandOverErrors handOver : handOvers) {
+                handOver.keep(exception);
+            }
+            ExceptionListener forwarded = previous.get();
+            if (forwarded != null) {
+                forwarded.onException(exception);
             }
         }
 
@@ -1016,13 +1017,11 @@ public class JMSListenerRegistry {
 
         @Override
         public void onException(JMSException exception) {
-            try {
-                ExceptionListener forwarded = previous.get();
-                if (forwarded != null) {
-                    forwarded.onException(exception);
-                }
-            } finally {
-                keep(exception);
+            // before the exception listener set before, which may take as long as it likes
+            keep(exception);
+            ExceptionListener forwarded = previous.get();
+            if (forwarded != null) {
+                forwarded.onException(exception);
             }
         }
 
