@@ -174,6 +174,31 @@ class ListenerRecoveryTest {
     }
 
     @Test
+    void aListenerHandedOverKeepsRunningAndTheRegistryThatAdoptsItGoesOnRecoveringItsSession() throws JMSException {
+        StubBroker broker = new StubBroker();
+        // the first registry retries only after an hour
+        JMSListenerRegistry previous = registry(recovery(true, 5, Duration.ofHours(1)));
+        previous.register(broker.connection, JMSDestinationType.QUEUE, "orders", false, Session.AUTO_ACKNOWLEDGE,
+            message -> { }, null, true, Optional.empty(), null);
+        broker.sessions.get(0).broken = true;
+        broker.failedSessions.set(1);
+        broker.reportError(SESSION_DIED);
+        await(() -> broker.sessionAttempts.get() == 2);
+
+        JMSListenerRegistry.HandedOver handedOver = previous.handOver(listener -> true);
+        previous.shutdown();
+        assertFalse(handedOver.isEmpty());
+        assertEquals(2, broker.sessionAttempts.get(), "the registry that handed it over neither stopped it nor retried");
+
+        JMSListenerRegistry next = registry(recovery(true, 5, Duration.ofMillis(1)));
+        next.adopt(handedOver);
+
+        await(() -> broker.sessions.size() == 2 && broker.sessions.get(1).consumers.size() == 1);
+        next.shutdown();
+        assertTrue(broker.sessions.get(1).closed, "the registry that adopted it stops it");
+    }
+
+    @Test
     void theRetriesStopWhenTheRegistryShutsDown() throws JMSException {
         StubBroker broker = new StubBroker();
         JMSListenerRegistry registry = registry(recovery(true, 1, Duration.ofMillis(1)));

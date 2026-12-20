@@ -39,6 +39,7 @@ public class PooledConnection extends PooledObject<Connection> implements Connec
 
     private final AtomicReference<JMSException> failure = new AtomicReference<>();
     private final AtomicReference<ExceptionListener> exceptionListener = new AtomicReference<>();
+    private volatile ExceptionListener providerExceptionListener;
 
     public PooledConnection(Connection connection,
                             AbstractPool<PooledObject<Connection>> connectionPool) {
@@ -97,6 +98,32 @@ public class PooledConnection extends PooledObject<Connection> implements Connec
      */
     public boolean isBroken() {
         return failure.get() != null;
+    }
+
+    /**
+     * Sets the exception listener that the connection factory of the provider had set on the connection, which
+     * {@link #restoreProviderExceptionListener()} puts back.
+     *
+     * @param listener the listener of the provider, or {@code null}
+     */
+    void setProviderExceptionListener(ExceptionListener listener) {
+        providerExceptionListener = listener;
+        exceptionListener.set(listener);
+    }
+
+    /**
+     * Marks the connection as broken because its pool closed it, so that the pool discards it rather than lend it
+     * again, without telling an exception listener.
+     */
+    void markClosedByPool() {
+        failure.compareAndSet(null, new JMSException("The JMS connection pool closed the connection"));
+    }
+
+    /**
+     * Replaces the exception listener that a borrower set by the one the connection factory of the provider had set.
+     */
+    void restoreProviderExceptionListener() {
+        exceptionListener.set(providerExceptionListener);
     }
 
     /**

@@ -22,8 +22,10 @@ import io.micronaut.context.reload.ReloadStrategy;
 import io.micronaut.dev.tck.ReloadHarness;
 import io.micronaut.dev.tck.ReloadTck;
 import io.micronaut.jms.pool.JMSConnectionPool;
+import io.micronaut.jms.pool.PooledConnection;
 import jakarta.jms.Connection;
 import jakarta.jms.ConnectionFactory;
+import jakarta.jms.ExceptionListener;
 import jakarta.jms.MessageProducer;
 import jakarta.jms.Session;
 import org.apache.activemq.artemis.jms.client.ActiveMQJMSConnectionFactory;
@@ -116,6 +118,12 @@ class JMSReloadTest {
             JMSConnectionPool pool = harness.context().getBean(JMSConnectionPool.class);
             ConnectionFactory factory = harness.context().getBean(ActiveMQJMSConnectionFactory.class);
 
+            // a borrower sets an exception listener and gives the connection back without removing it
+            PooledConnection borrowed = (PooledConnection) pool.createConnection();
+            ExceptionListener borrowers = exception -> { };
+            borrowed.setExceptionListener(borrowers);
+            borrowed.close();
+
             harness.source("example.Listener", LISTENER.formatted(QUEUE, "second"));
             long reloadStart = System.nanoTime();
             harness.reload();
@@ -126,6 +134,9 @@ class JMSReloadTest {
             ReloadTck.assertRetained(harness, pool);
             ReloadTck.assertRetained(harness, factory);
             assertSame(pool, harness.context().getBean(JMSConnectionPool.class));
+            assertNotSame(borrowers, borrowed.getExceptionListener(), "the retained pool no longer calls the listener of the stopped application");
+            borrowed = null;
+            borrowers = null;
 
             // the retired context stopped its listener as it stopped: every message reaches the second generation
             for (int i = 0; i < 4; i++) {

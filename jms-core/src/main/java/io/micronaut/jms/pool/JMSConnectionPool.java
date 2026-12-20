@@ -15,6 +15,7 @@
  */
 package io.micronaut.jms.pool;
 
+import io.micronaut.core.annotation.Internal;
 import io.micronaut.messaging.exceptions.MessagingSystemException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,7 +24,9 @@ import jakarta.jms.Connection;
 import jakarta.jms.ConnectionFactory;
 import jakarta.jms.JMSContext;
 import jakarta.jms.JMSException;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Decorator of the provided {@link ConnectionFactory} to ensure maximum reuse
@@ -37,6 +40,11 @@ public class JMSConnectionPool extends AbstractPool<PooledObject<Connection>> im
     private static final Logger LOGGER = LoggerFactory.getLogger(JMSConnectionPool.class);
 
     private final ConnectionFactory connectionFactory;
+    /**
+     * The connections this pool opened and has not discarded, idle or lent, for {@link #close()}.
+     */
+    private final Set<PooledConnection> opened = ConcurrentHashMap.newKeySet();
+    private volatile boolean closed;
 
     public JMSConnectionPool(ConnectionFactory connectionFactory,
                              int initialPoolSize,
@@ -54,6 +62,13 @@ public class JMSConnectionPool extends AbstractPool<PooledObject<Connection>> im
             PooledConnection pooled = new PooledConnection(connection, this);
             listenForFailures(connection, pooled);
             connection.start(); // TODO config autostart
+            opened.add(pooled);
+            if (closed) {
+                // created while or after the pool closed, whose close may not have seen it
+                opened.remove(pooled);
+                connection.close();
+                throw new MessagingSystemException("The JMS connection pool is closed");
+            }
             return pooled;
         } catch (JMSException | RuntimeException e) {
             throw new MessagingSystemException("Problem creating pooled Connection", e);
@@ -63,7 +78,7 @@ public class JMSConnectionPool extends AbstractPool<PooledObject<Connection>> im
     private static void listenForFailures(Connection connection, PooledConnection pooled) {
         try {
             // keeps a listener that the provider already set, such as the one of ActiveMQConnectionFactory#setExceptionListener
-            pooled.setExceptionListener(connection.getExceptionListener());
+            pooled.setProviderExceptionListener(connection.getExceptionListener());
             connection.setExceptionListener(pooled::onException);
         } catch (JMSException | RuntimeException e) {
             LOGGER.debug("The JMS provider does not report connection failures: {}", e.getMessage());
@@ -91,6 +106,10 @@ public class JMSConnectionPool extends AbstractPool<PooledObject<Connection>> im
 
     @Override
     protected void discard(PooledObject<Connection> pooledObject) {
+        if (!opened.remove(PooledConnection.of(pooledObject)) && closed) {
+            // closed with the pool already
+            return;
+        }
         LOGGER.warn("Closing a JMS connection that the provider reported an error on: {}", pooledObject.get(),
             PooledConnection.of(pooledObject).getFailure());
         try {
@@ -133,6 +152,45 @@ public class JMSConnectionPool extends AbstractPool<PooledObject<Connection>> im
     @Override
     public JMSContext createContext(int sessionMode) {
         return connectionFactory.createContext(sessionMode);
+    }
+
+    /**
+     * Closes the connections this pool opened, the idle ones and those it lent, which closes the sessions on them.
+     * It is meant for a pool that nothing uses any more, such as one destroyed with its context. A provider whose
+     * connection factory does not close the connections it created when it is closed needs this, so that they do not
+     * outlive the pool. The pool lends no connection afterwards, and opens none: one requested from it fails, and a
+     * connection lent before and given back afterwards is discarded.
+     *
+     * @since 5.3.0
+     */
+    public void close() {
+        closed = true;
+        pool.clear();
+        for (PooledConnection connection : opened) {
+            opened.remove(connection);
+            // broken, so that the pool discards it rather than lend it again when it is given back
+            connection.markClosedByPool();
+            try {
+                connection.get().close();
+            } catch (JMSException | RuntimeException e) {
+                LOGGER.debug("Unable to close a pooled JMS connection: {}", e.getMessage(), e);
+            }
+        }
+    }
+
+    /**
+     * Puts back, on every connection this pool opened, the exception listener that the connection factory of the
+     * provider had set, in place of one that a borrower set and left. In development mode a pool that survives a
+     * restart does this as the next application context adopts it, so that it no longer calls a listener of the
+     * stopped application.
+     *
+     * @since 5.3.0
+     */
+    @Internal
+    public void restoreProviderExceptionListeners() {
+        for (PooledConnection connection : opened) {
+            connection.restoreProviderExceptionListener();
+        }
     }
 
     /**

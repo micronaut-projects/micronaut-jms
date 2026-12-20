@@ -20,6 +20,7 @@ import io.micronaut.context.BeanRegistration;
 import io.micronaut.context.Qualifier;
 import io.micronaut.context.WatchableBeanContext;
 import io.micronaut.context.annotation.Context;
+import io.micronaut.context.annotation.Executable;
 import io.micronaut.context.env.DevelopmentActive;
 import io.micronaut.context.reload.ClassChange;
 import io.micronaut.context.reload.ClassChangeEvent;
@@ -38,6 +39,7 @@ import io.micronaut.jms.bind.JMSArgumentBinderRegistry;
 import io.micronaut.jms.listener.JMSListenerErrorHandler;
 import io.micronaut.jms.listener.JMSListenerRegistry;
 import io.micronaut.jms.listener.JMSListenerSuccessHandler;
+import io.micronaut.jms.observation.JMSMessageObserver;
 import io.micronaut.jms.serdes.DefaultSerializerDeserializer;
 import io.micronaut.jms.serdes.Deserializer;
 import io.micronaut.jms.serdes.Serializer;
@@ -46,8 +48,13 @@ import org.slf4j.LoggerFactory;
 
 import java.lang.annotation.Annotation;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
 
@@ -59,26 +66,39 @@ import java.util.stream.Stream;
  *     <li>A definition of a {@link JMSListener} bean registered or removed, or a listener class changed in place,
  *     restarts the listeners: the {@link JMSListenerRegistry}, which stops every listener it started as it is
  *     destroyed, is recreated, then the changed listener beans, then the queue and topic listener processors.</li>
- *     <li>A {@link Serializer}, {@link Deserializer}, {@link JMSListenerErrorHandler} or
- *     {@link JMSListenerSuccessHandler} definition registered or removed, a class of one of them, of the binder
- *     registry, or of a factory that produces one, changed in place, or a class change applied in place that retires
- *     a classloader, also recreates the default serializer, which caches the JSON mapper, and the
- *     {@link JMSArgumentBinderRegistry}, which caches the deserializer. The registry of listeners receives the global
- *     handlers, so recreating it picks up a handler registered or removed.</li>
+ *     <li>A {@link Serializer}, {@link Deserializer}, {@link JMSListenerErrorHandler},
+ *     {@link JMSListenerSuccessHandler} or {@link JMSMessageObserver} definition registered or removed, a class of one
+ *     of them, of the binder registry, or of a factory that produces one, changed in place, or a class change applied
+ *     in place that retires a classloader, also recreates the default serializer, which caches the JSON mapper, and
+ *     the {@link JMSArgumentBinderRegistry}, which caches the deserializer. A bean of the context built from a changed
+ *     class, such as a deserializer that a changed factory method produced, is recreated too. The registry of
+ *     listeners receives the global handlers and the observers, so recreating it picks up one registered or
+ *     removed.</li>
  *     <li>A class change applied in place that touches none of these recreates nothing.</li>
  * </ul>
  *
  * <p>The context creates a recreated processor again at once and gives it the {@link io.micronaut.jms.annotations.Queue}
  * or {@link io.micronaut.jms.annotations.Topic} methods it gave it at startup, so that it registers the listeners again
  * on top of the new beans, in the new registry of listeners. The registry is recreated first, so that the listeners
- * of the previous beans stop before the new ones start. A {@link io.micronaut.jms.annotations.JMSProducer} client caches nothing: it resolves its
- * serializer and connection pool on each call, so it is left as it is.</p>
+ * of the previous beans stop before the new ones start. A listener definition registered after startup is not among
+ * the methods the context gives a recreated processor, nor does a processor that no listener needed at startup exist
+ * to receive it, so the reloader gives the processor of its destination type the methods of such a definition, unless
+ * the processor received them already. A {@link io.micronaut.jms.annotations.JMSProducer} client caches nothing but
+ * the observers: it resolves its serializer and connection pool on each call, so it is left as it is.</p>
+ *
+ * <p>The listeners that other code registered through the public methods of the registry, rather than a processor,
+ * are handed over to the new registry, still running, so that they keep consuming. They keep the global handlers and
+ * observers they were registered with.</p>
  *
  * <p>A change that restarts the application is ignored: the new context starts new listeners, and the one it
  * replaces stops its own as it stops. The registry has no way to stop the listeners of one bean, so a change of one
  * listener restarts all of them. Each bean is recreated through {@link WatchableBeanContext#recreate(Object)}; a
  * context that does not track bean dependencies recreates nothing, and the listeners keep running as they are until a
  * restart.</p>
+ *
+ * <p>The changed beans are looked for among the singletons the context holds, never among all its definitions:
+ * evaluating the conditions of the definitions of unrelated beans could cache a failure that a later registration
+ * would have lifted.</p>
  *
  * <p>The watches run after those of other modules. The reloader holds the context only, never a JMS bean: a bean
  * that received one is a dependent of it, which recreating it would destroy along with its watches.</p>
@@ -103,7 +123,7 @@ final class DevelopmentJMSReloader {
      * The types of a class whose change makes the registries stale.
      */
     private static final List<Class<?>> REGISTERED_TYPES = List.of(Serializer.class, Deserializer.class, JMSArgumentBinderRegistry.class,
-        JMSListenerErrorHandler.class, JMSListenerSuccessHandler.class);
+        JMSListenerErrorHandler.class, JMSListenerSuccessHandler.class, JMSMessageObserver.class);
 
     /**
      * The stereotypes of a listener, on the class or a method.
@@ -111,17 +131,30 @@ final class DevelopmentJMSReloader {
     private static final List<Class<? extends Annotation>> LISTENER_STEREOTYPES = List.of(JMSListener.class);
 
     /**
+     * The processors of the listener methods, by the annotation of the methods they register listeners for.
+     */
+    private static final Map<Class<? extends Annotation>, Class<? extends AbstractJMSListenerMethodProcessor<?>>> PROCESSORS = Map.of(
+        io.micronaut.jms.annotations.Queue.class, JMSQueueListenerMethodProcessor.class,
+        io.micronaut.jms.annotations.Topic.class, JMSTopicListenerMethodProcessor.class);
+
+    /**
      * The listener beans: a {@link JMSListener} on the class, or on an executable method.
      */
     private static final Qualifier<Object> LISTENERS = new ListenerQualifier();
 
     /**
-     * The beans the registries are built from: the serializers, the deserializers, the binder registry and the
-     * listener handlers.
+     * The beans the registries are built from: the serializers, the deserializers, the binder registry, the
+     * listener handlers and the observers.
      */
     private static final Qualifier<Object> REGISTERED = new RegisteredQualifier();
 
     private final BeanContext beanContext;
+
+    /**
+     * The listener definitions registered after startup and not removed since, whose methods the reloader gives the
+     * processors that did not receive them.
+     */
+    private final Set<BeanDefinition<?>> addedListeners = Collections.synchronizedSet(new LinkedHashSet<>());
 
     /**
      * @param beanContext The context, watched when it can be
@@ -142,15 +175,17 @@ final class DevelopmentJMSReloader {
             return;
         }
         if (!change.retiredLoaders().isEmpty()) {
-            restartListeners(true, List.of(), "a reload retired a classloader");
+            restartListeners(new Restart(true, List.of(), List.of(), "a reload retired a classloader"));
             return;
         }
         List<String> listeners = new ArrayList<>();
+        List<Object> products = new ArrayList<>();
         boolean classesTouchRegistries = collectChangedClasses(change, listeners);
-        boolean definitionsTouchRegistries = collectChangedDefinitions(change, listeners);
+        boolean definitionsTouchRegistries = collectChangedBeans(change, listeners, products);
         boolean registries = classesTouchRegistries || definitionsTouchRegistries;
         if (registries || !listeners.isEmpty()) {
-            restartListeners(registries, listeners, registries ? "a serializer, a deserializer or a listener handler changed" : listeners + " changed");
+            restartListeners(new Restart(registries, products, listeners,
+                registries ? "a serializer, a deserializer, a listener handler or an observer changed" : listeners + " changed"));
         }
     }
 
@@ -177,21 +212,29 @@ final class DevelopmentJMSReloader {
     }
 
     /**
-     * Adds the listeners among the definitions the change touches, as the beans were when the context was compiled: a
-     * change applied in place leaves the definitions as they were.
+     * Adds the listeners, and the beans the registries are built from, among the singletons the context holds that a
+     * change applied in place touches: their bean type or a superclass of it, the factory that declares them, or the
+     * class their advice intercepts, as the event tells. Only the singletons the context holds are read, so that no
+     * condition of a definition is evaluated: a change applied in place leaves the definitions as they were.
      *
      * @param change The change
      * @param listeners The listener classes, added to
-     * @return Whether a definition the change touches is one the registries are built from
+     * @param products The beans the registries are built from that the change touches, added to
+     * @return Whether a bean the change touches is one the registries are built from
      */
-    private boolean collectChangedDefinitions(ClassChangeEvent change, List<String> listeners) {
-        boolean registries = false;
-        for (BeanDefinition<?> definition : changedDefinitions(change)) {
+    private boolean collectChangedBeans(ClassChangeEvent change, List<String> listeners, List<Object> products) {
+        for (BeanRegistration<?> registration : beanContext.getActiveBeanRegistrations(LISTENERS)) {
+            BeanDefinition<?> definition = registration.getBeanDefinition();
             String beanType = definition.getBeanType().getName();
-            if (declares(definition, LISTENER_STEREOTYPES) && !listeners.contains(beanType)) {
+            if (change.affectsDefinition(definition) && declares(definition, LISTENER_STEREOTYPES) && !listeners.contains(beanType)) {
                 listeners.add(beanType);
             }
-            if (isRegisteredBean(definition)) {
+        }
+        boolean registries = false;
+        for (BeanRegistration<?> registration : beanContext.getActiveBeanRegistrations(REGISTERED)) {
+            if (change.affectsDefinition(registration.getBeanDefinition())) {
+                // created again, so that one a changed factory method produced is produced again by the new code
+                add(products, registration.bean());
                 registries = true;
             }
         }
@@ -238,23 +281,6 @@ final class DevelopmentJMSReloader {
     }
 
     /**
-     * The definitions of the context built from a class of a change applied in place: its bean type or a superclass
-     * of it, the factory that declares it, or the class its advice intercepts, as the event tells.
-     *
-     * @param change The change
-     * @return The definitions
-     */
-    private List<BeanDefinition<?>> changedDefinitions(ClassChangeEvent change) {
-        List<BeanDefinition<?>> changed = new ArrayList<>();
-        for (BeanDefinition<?> definition : beanContext.getAllBeanDefinitions()) {
-            if (change.affectsDefinition(definition)) {
-                changed.add(definition);
-            }
-        }
-        return changed;
-    }
-
-    /**
      * Whether a definition carries one of the stereotypes, on the class or an executable method.
      *
      * @param definition The definition
@@ -283,8 +309,8 @@ final class DevelopmentJMSReloader {
     }
 
     /**
-     * Whether a bean is one the registries are built from: a serializer, a deserializer, the binder registry or a
-     * listener handler.
+     * Whether a bean is one the registries are built from: a serializer, a deserializer, the binder registry, a
+     * listener handler or an observer.
      */
     private static boolean isRegisteredBean(BeanType<?> candidate) {
         Class<?> beanType = candidate.getBeanType();
@@ -297,46 +323,165 @@ final class DevelopmentJMSReloader {
     }
 
     /**
-     * Recreates the registry of listeners, which stops every listener, what changed, and the processors. The context
-     * creates a processor again at once and gives it the listener methods, as at startup, so that it registers the
-     * listeners again on top of the new beans, in the new registry.
+     * Recreates the registry of listeners, which stops every listener it started, what changed, and the processors.
+     * The context creates a processor again at once and gives it the listener methods, as at startup, so that it
+     * registers the listeners again on top of the new beans, in the new registry. The listeners that other code
+     * registered are handed over to the new registry, and the processors are given the methods of the listener
+     * definitions registered after startup.
      *
-     * @param registries Whether to recreate the default serializer and the binder registry, and the beans that
-     * received them
-     * @param listeners The listener classes that changed, whose beans are recreated
-     * @param reason Why, for the log
+     * @param restart What to recreate, and why
      */
-    private void restartListeners(boolean registries, List<String> listeners, String reason) {
+    private void restartListeners(Restart restart) {
         if (!(beanContext instanceof WatchableBeanContext context)) {
             return;
         }
+        List<AbstractJMSListenerMethodProcessor<?>> processors = new ArrayList<>();
+        for (BeanRegistration<AbstractJMSListenerMethodProcessor> registration : beanContext.getActiveBeanRegistrations(AbstractJMSListenerMethodProcessor.class)) {
+            processors.add(registration.bean());
+        }
+        // a registry without a processor holds the consumers that other code registered, and still gives new ones its
+        // handlers and observers
+        boolean running = !processors.isEmpty() || !beanContext.getActiveBeanRegistrations(JMSListenerRegistry.class).isEmpty();
+        if (running && context.isRecreateSupported()) {
+            LOG.debug("Restarting the JMS listeners: {}", restart.reason());
+            recreate(context, processors, restart);
+        }
+        // also when no processor was needed so far, such as for the first listener of a destination type
+        giveAddedListeners();
+    }
+
+    /**
+     * Recreates the registries of listeners, keeping the listeners that other code registered, what changed, and the
+     * processors.
+     *
+     * @param context The context
+     * @param processors The processors the context holds
+     * @param restart What to recreate
+     */
+    private void recreate(WatchableBeanContext context, List<AbstractJMSListenerMethodProcessor<?>> processors, Restart restart) {
         // taken first: recreating one destroys the beans that received it, as the graph records them. The registry of
         // listeners goes first, so that the listeners of the previous beans stop before any is registered again; the
-        // processors go last, recreated already, and so skipped, when a registry they received was
+        // processors go last, recreated already, and so skipped, when a bean they received was
+        Set<io.micronaut.jms.listener.JMSListener> annotated = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (AbstractJMSListenerMethodProcessor<?> processor : processors) {
+            annotated.addAll(processor.registeredListeners());
+        }
         List<Object> beans = new ArrayList<>();
+        Map<BeanRegistration<JMSListenerRegistry>, JMSListenerRegistry.HandedOver> handedOver = new LinkedHashMap<>();
         for (BeanRegistration<JMSListenerRegistry> registration : beanContext.getActiveBeanRegistrations(JMSListenerRegistry.class)) {
+            // the listeners of the processors stop with the registry, the others keep running in the new one
+            handedOver.put(registration, registration.bean().handOver(listener -> !annotated.contains(listener)));
             add(beans, registration.bean());
         }
-        if (!listeners.isEmpty()) {
-            addListenerBeans(beans, listeners);
+        for (Object product : restart.products()) {
+            add(beans, product);
         }
-        if (registries) {
+        if (!restart.listeners().isEmpty()) {
+            addListenerBeans(beans, restart.listeners());
+        }
+        if (restart.registries()) {
             addRegistryBeans(beans);
         }
-        boolean processors = false;
-        for (BeanRegistration<AbstractJMSListenerMethodProcessor> registration : beanContext.getActiveBeanRegistrations(AbstractJMSListenerMethodProcessor.class)) {
-            add(beans, registration.bean());
-            processors = true;
+        for (AbstractJMSListenerMethodProcessor<?> processor : processors) {
+            add(beans, processor);
         }
-        if (!processors) {
+        try {
+            for (Object bean : beans) {
+                // false for a bean destroyed with one recreated before it
+                context.recreate(bean);
+            }
+        } finally {
+            adopt(handedOver);
+        }
+    }
+
+    /**
+     * Gives the listeners handed over to the registry that replaced the one that held them, or back to that one when
+     * it was not replaced. A registry that was destroyed and not replaced stops them.
+     *
+     * @param handedOver The listeners each registry handed over
+     */
+    private void adopt(Map<BeanRegistration<JMSListenerRegistry>, JMSListenerRegistry.HandedOver> handedOver) {
+        for (Map.Entry<BeanRegistration<JMSListenerRegistry>, JMSListenerRegistry.HandedOver> entry : handedOver.entrySet()) {
+            JMSListenerRegistry.HandedOver listeners = entry.getValue();
+            if (listeners.isEmpty()) {
+                continue;
+            }
+            BeanRegistration<JMSListenerRegistry> previous = entry.getKey();
+            try {
+                currentRegistry(previous.getBeanDefinition()).adopt(listeners);
+            } catch (RuntimeException e) {
+                LOG.error("Unable to hand the JMS listeners registered through {} over to its new instance, so they stop", previous.bean(), e);
+                previous.bean().adopt(listeners);
+            }
+        }
+    }
+
+    private JMSListenerRegistry currentRegistry(BeanDefinition<JMSListenerRegistry> definition) {
+        for (BeanRegistration<JMSListenerRegistry> registration : beanContext.getActiveBeanRegistrations(JMSListenerRegistry.class)) {
+            if (registration.getBeanDefinition().equals(definition)) {
+                return registration.bean();
+            }
+        }
+        return beanContext.getBean(definition);
+    }
+
+    /**
+     * Gives the processor of each destination type the methods of the listener definitions registered after startup
+     * that it did not receive: the context gives a recreated processor only the methods it gave it at startup, and a
+     * processor that no listener needed until now is created for them.
+     */
+    private void giveAddedListeners() {
+        List<BeanDefinition<?>> added;
+        synchronized (addedListeners) {
+            added = new ArrayList<>(addedListeners);
+        }
+        if (added.isEmpty()) {
             return;
         }
-        LOG.debug("Restarting the JMS listeners: {}", reason);
-        for (Object bean : beans) {
-            // false for a bean destroyed with one recreated before it, and for all of them in a context that does
-            // not track bean dependencies: they are kept, and the listeners keep running until a restart
-            context.recreate(bean);
+        for (Map.Entry<Class<? extends Annotation>, Class<? extends AbstractJMSListenerMethodProcessor<?>>> entry : PROCESSORS.entrySet()) {
+            Map<BeanDefinition<Object>, List<ExecutableMethod<Object, ?>>> methods = methodsAnnotated(added, entry.getKey());
+            if (methods.isEmpty()) {
+                continue;
+            }
+            AbstractJMSListenerMethodProcessor<?> processor = beanContext.findBean(entry.getValue()).orElse(null);
+            if (processor == null) {
+                continue;
+            }
+            for (Map.Entry<BeanDefinition<Object>, List<ExecutableMethod<Object, ?>>> listener : methods.entrySet()) {
+                BeanDefinition<Object> definition = listener.getKey();
+                // a definition whose bean the context cannot resolve, such as one whose conditions fail, stays inactive
+                if (processor.wasGiven(definition) || !beanContext.containsBean(definition.getBeanType())) {
+                    continue;
+                }
+                try {
+                    for (ExecutableMethod<Object, ?> method : listener.getValue()) {
+                        processor.process(definition, method);
+                    }
+                } catch (RuntimeException e) {
+                    LOG.error("Unable to register the JMS listeners of {} after it was registered", definition.getBeanType().getName(), e);
+                }
+            }
         }
+    }
+
+    /**
+     * The methods marked for processing at startup that carry the annotation, of each definition, as the context gives
+     * them to a processor.
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<BeanDefinition<Object>, List<ExecutableMethod<Object, ?>>> methodsAnnotated(List<BeanDefinition<?>> definitions,
+                                                                                                   Class<? extends Annotation> annotationType) {
+        Map<BeanDefinition<Object>, List<ExecutableMethod<Object, ?>>> annotated = new LinkedHashMap<>();
+        for (BeanDefinition<?> candidate : definitions) {
+            BeanDefinition<Object> definition = (BeanDefinition<Object>) candidate;
+            for (ExecutableMethod<Object, ?> method : definition.getExecutableMethodsForProcessing()) {
+                if (method.getAnnotationMetadata().getAnnotationTypesByStereotype(Executable.class).contains(annotationType)) {
+                    annotated.computeIfAbsent(definition, ignored -> new ArrayList<>()).add(method);
+                }
+            }
+        }
+        return annotated;
     }
 
     /**
@@ -392,6 +537,18 @@ final class DevelopmentJMSReloader {
     }
 
     /**
+     * What a restart recreates.
+     *
+     * @param registries Whether to recreate the default serializer and the binder registry, and the beans that
+     * received them
+     * @param products The beans the registries are built from that changed, recreated
+     * @param listeners The listener classes that changed, whose beans are recreated
+     * @param reason Why, for the log
+     */
+    private record Restart(boolean registries, List<Object> products, List<String> listeners, String reason) {
+    }
+
+    /**
      * Restarts the listeners when a listener definition is registered or removed. The first batch is what the
      * processors were given at startup.
      */
@@ -399,7 +556,11 @@ final class DevelopmentJMSReloader {
         @Override
         public void onChange(BeanDefinitionChange<Object> change) {
             if (!ignored(change)) {
-                restartListeners(false, names(change), "listener definitions changed");
+                synchronized (addedListeners) {
+                    change.removed().forEach(addedListeners::remove);
+                    addedListeners.addAll(change.added());
+                }
+                restartListeners(new Restart(false, List.of(), names(change), "listener definitions changed"));
             }
         }
 
@@ -460,8 +621,8 @@ final class DevelopmentJMSReloader {
     }
 
     /**
-     * Selects the beans the registries are built from: a serializer, a deserializer, the binder registry or a
-     * listener handler.
+     * Selects the beans the registries are built from: a serializer, a deserializer, the binder registry, a listener
+     * handler or an observer.
      */
     private static final class RegisteredQualifier implements Qualifier<Object> {
         @Override
@@ -476,19 +637,19 @@ final class DevelopmentJMSReloader {
 
         @Override
         public String toString() {
-            return "serializers, deserializers and listener handlers";
+            return "serializers, deserializers, listener handlers and observers";
         }
     }
 
     /**
-     * Recreates the registries when a serializer, deserializer, binder registry or listener handler definition is
-     * registered or removed. The first batch is what they were built from.
+     * Recreates the registries when a serializer, deserializer, binder registry, listener handler or observer
+     * definition is registered or removed. The first batch is what they were built from.
      */
     private final class RegistryDefinitionsWatcher implements BeanDefinitionWatcher<Object>, Ordered {
         @Override
         public void onChange(BeanDefinitionChange<Object> change) {
             if (!ignored(change)) {
-                restartListeners(true, List.of(), names(change) + " registered or removed");
+                restartListeners(new Restart(true, List.of(), List.of(), names(change) + " registered or removed"));
             }
         }
 
