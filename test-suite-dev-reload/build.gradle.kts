@@ -42,6 +42,9 @@ dependencies {
     testImplementation(platform(mn.micronaut.core.bom))
     testImplementation(projects.micronautJmsActivemqArtemis)
     testImplementation(projects.micronautJmsSqs)
+    testImplementation(projects.micronautJmsActivemqClassic)
+    // an embedded ActiveMQ "Classic" broker, whose connections tell whether the pool closed them
+    testImplementation(libs.activemq.broker)
     testImplementation(mn.micronaut.dev.tck)
     // the reload harness compiles the application under test with the processors on the test classpath
     testImplementation(mn.micronaut.inject.java)

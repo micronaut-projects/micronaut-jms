@@ -15,6 +15,7 @@
  */
 package io.micronaut.jms.activemq.classic.configuration;
 
+import io.micronaut.context.annotation.Bean;
 import io.micronaut.context.annotation.EachBean;
 import io.micronaut.context.annotation.Factory;
 import io.micronaut.context.annotation.Retain;
@@ -31,13 +32,16 @@ class JmsConnectionPoolActiveMQConnectionFactory {
      * Creates a {@link JMSConnectionPool} from each registered {@link ActiveMQConnectionFactory} in the context.
      * The configuration is received by the method rather than held by the factory, so that the factory and the pool
      * keep only the pool sizes they copied, as development mode retains them across a restart until a change under
-     * {@value JMSConfigurationProperties#PREFIX}.
+     * {@value JMSConfigurationProperties#PREFIX}. The ActiveMQ "Classic" connection factory does not close the
+     * connections it created, so the pool closes its own as it is destroyed: on shutdown, and in development mode
+     * when a change releases it, whereas a pool retained across a restart keeps them open.
      * @param connectionFactory Connection Factory
      * @param properties JMS Configuration
      * @return JMS Connection Pool
      */
     @EachBean(ActiveMQConnectionFactory.class)
     @Singleton
+    @Bean(preDestroy = "close")
     @Retain(invalidatedBy = JMSConfigurationProperties.PREFIX)
     JMSConnectionPool createJmsConnectionPool(ActiveMQConnectionFactory connectionFactory, JMSConfigurationProperties properties) {
         return new JMSConnectionPool(connectionFactory, properties.getInitialPoolSize(), properties.getMaxPoolSize());

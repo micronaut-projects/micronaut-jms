@@ -16,6 +16,7 @@
 package io.micronaut.jms.listener;
 
 import io.micronaut.context.exceptions.ConfigurationException;
+import io.micronaut.core.annotation.Internal;
 import io.micronaut.core.util.CollectionUtils;
 import io.micronaut.jms.configuration.properties.JMSListenerRecoveryConfiguration;
 import io.micronaut.jms.model.JMSDestinationType;
@@ -40,6 +41,7 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -49,6 +51,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
 /**
  * Registry for all {@link JMSListener}s managed by Micronaut JMS. Listeners can be dynamically registered
@@ -561,6 +564,88 @@ public class JMSListenerRegistry {
     }
 
     /**
+     * Takes the listeners that the predicate selects out of this registry, still running: this registry no longer
+     * stops them, gives back their connection or recovers their session. Another registry takes them over with
+     * {@link #adopt(HandedOver)}. In development mode the registry is recreated to restart the listeners of the
+     * annotated methods, and the listeners that other code registered are handed over to the new registry, so that
+     * they keep running. They keep the global handlers and observers this registry gave them.
+     *
+     * @param selected Selects the listeners to hand over
+     * @return The listeners handed over
+     * @since 5.3.0
+     */
+    @Internal
+    public HandedOver handOver(Predicate<JMSListener> selected) {
+        List<JMSListener> taken = new ArrayList<>();
+        synchronized (listeners) {
+            for (Iterator<JMSListener> iterator = listeners.iterator(); iterator.hasNext(); ) {
+                JMSListener listener = iterator.next();
+                if (selected.test(listener)) {
+                    iterator.remove();
+                    taken.add(listener);
+                }
+            }
+        }
+        List<HandedOver.Entry> entries = new ArrayList<>(taken.size());
+        for (JMSListener listener : taken) {
+            entries.add(new HandedOver.Entry(listener, pooledConnections.remove(listener),
+                dedicatedConnections.remove(listener), connectionListenedTo(listener), recovering.contains(listener)));
+            // a recovery this registry scheduled stops at its next attempt, as the listener is no longer here
+            stopListeningForErrors(listener);
+        }
+        return new HandedOver(entries);
+    }
+
+    /**
+     * Takes over the listeners that another registry {@link #handOver(Predicate) handed over}, as if they had been
+     * registered here: this registry stops them, gives back their connection and recovers their session. A registry
+     * that has shut down stops them at once.
+     *
+     * @param handedOver The listeners another registry handed over
+     * @since 5.3.0
+     */
+    @Internal
+    public void adopt(HandedOver handedOver) {
+        boolean stopped;
+        synchronized (this) {
+            stopped = shutdown;
+        }
+        if (stopped) {
+            handedOver.stop();
+            return;
+        }
+        for (HandedOver.Entry entry : handedOver.entries) {
+            listeners.add(entry.listener);
+            if (entry.pooled != null) {
+                pooledConnections.put(entry.listener, entry.pooled);
+            }
+            if (entry.dedicated != null) {
+                dedicatedConnections.put(entry.listener, entry.dedicated);
+            }
+            if (entry.listenedTo != null && recoveryConfiguration.isEnabled()) {
+                listenForErrors(entry.listenedTo, entry.listener);
+                if (entry.recovering && recovering.add(entry.listener)) {
+                    // the previous registry was recovering its session: this one goes on, as the provider may report
+                    // nothing more
+                    JMSException error = new JMSException("The session of the listener was being recovered when it was handed over");
+                    schedule(() -> recover(entry.listener, error, 1), Duration.ZERO, entry.listener);
+                }
+            }
+        }
+    }
+
+    private @Nullable Connection connectionListenedTo(JMSListener listener) {
+        synchronized (connectionErrors) {
+            for (ConnectionErrors errors : connectionErrors.values()) {
+                if (errors.consumers.contains(listener)) {
+                    return errors.connection;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
      * Shuts down all registered {@link JMSListener}s, returns the pooled connections they were registered with
      * to their pool and closes their dedicated connections, each connection once however many listeners share it.
      * If a listener fails to shut down then it is logged and skipped, and its pooled connection is not returned
@@ -670,6 +755,83 @@ public class JMSListenerRegistry {
             } catch (JMSException | RuntimeException e) {
                 LOGGER.debug("Unable to restore the exception listener of connection {}: {}", connection, e.getMessage());
             }
+        }
+    }
+
+    /**
+     * The running listeners a registry {@link #handOver(Predicate) handed over}, with the connections it held for them,
+     * for another registry to {@link #adopt(HandedOver) adopt}.
+     *
+     * @since 5.3.0
+     */
+    @Internal
+    public static final class HandedOver {
+
+        private final List<Entry> entries;
+
+        private HandedOver(List<Entry> entries) {
+            this.entries = entries;
+        }
+
+        /**
+         * @return Whether no listener was handed over
+         */
+        public boolean isEmpty() {
+            return entries.isEmpty();
+        }
+
+        /**
+         * Stops the listeners, gives their pooled connections back and closes their dedicated connections, as the
+         * registry that held them would have on shutdown.
+         */
+        private void stop() {
+            Set<PooledObject<?>> released = Collections.newSetFromMap(new IdentityHashMap<>());
+            Set<PooledObject<?>> failed = Collections.newSetFromMap(new IdentityHashMap<>());
+            Set<Connection> dedicated = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (Entry entry : entries) {
+                try {
+                    entry.listener.stop();
+                    if (entry.pooled != null) {
+                        released.add(entry.pooled);
+                    }
+                } catch (JMSException | RuntimeException e) {
+                    LOGGER.error("Failed to shutdown listener", e);
+                    if (entry.pooled != null) {
+                        failed.add(entry.pooled);
+                    }
+                }
+                if (entry.dedicated != null) {
+                    dedicated.add(entry.dedicated);
+                }
+            }
+            released.removeAll(failed);
+            for (PooledObject<?> connection : released) {
+                try {
+                    connection.close();
+                } catch (JMSException | RuntimeException e) {
+                    LOGGER.error("Failed to return a listener connection to its pool", e);
+                }
+            }
+            for (Connection connection : dedicated) {
+                try {
+                    connection.close();
+                } catch (JMSException | RuntimeException e) {
+                    LOGGER.error("Failed to close a dedicated listener connection", e);
+                }
+            }
+        }
+
+        /**
+         * A listener handed over.
+         *
+         * @param listener The listener
+         * @param pooled The pooled connection to give back once it stops, or {@code null}
+         * @param dedicated The dedicated connection to close once it stops, or {@code null}
+         * @param listenedTo The connection whose errors make it check its session, or {@code null}
+         * @param recovering Whether the registry that handed it over was recovering its session
+         */
+        private record Entry(JMSListener listener, @Nullable PooledObject<?> pooled, @Nullable Connection dedicated,
+                             @Nullable Connection listenedTo, boolean recovering) {
         }
     }
 }

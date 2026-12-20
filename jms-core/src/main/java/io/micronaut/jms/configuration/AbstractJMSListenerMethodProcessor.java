@@ -52,11 +52,14 @@ import jakarta.jms.MessageListener;
 import jakarta.jms.Session;
 import java.lang.annotation.Annotation;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.stream.Collectors;
@@ -81,6 +84,13 @@ public abstract class AbstractJMSListenerMethodProcessor<T extends Annotation>
     private final JMSArgumentBinderRegistry jmsArgumentBinderRegistry;
     private final Class<T> clazz;
     private final List<ExecutorService> createdExecutors = new CopyOnWriteArrayList<>();
+    /**
+     * The listener definitions this processor was given and the listeners it registered for them, which the
+     * development reloader reads: a listener that other code registered through the registry is not among them.
+     */
+    private final Set<BeanDefinition<?>> givenDefinitions = ConcurrentHashMap.newKeySet();
+    private final Set<io.micronaut.jms.listener.JMSListener> registeredListeners =
+        Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
 
     protected AbstractJMSListenerMethodProcessor(BeanContext beanContext,
                                                  JMSArgumentBinderRegistry registry,
@@ -98,6 +108,7 @@ public abstract class AbstractJMSListenerMethodProcessor<T extends Annotation>
         if (listenerAnnotation == null) {
             return;
         }
+        givenDefinitions.add(beanDefinition);
 
         String connectionFactoryName = listenerAnnotation.getRequiredValue(String.class);
 
@@ -140,6 +151,32 @@ public abstract class AbstractJMSListenerMethodProcessor<T extends Annotation>
     }
 
     protected abstract JMSDestinationType getDestinationType();
+
+    /**
+     * @return The annotation of the methods this processor registers listeners for
+     */
+    final Class<T> annotationType() {
+        return clazz;
+    }
+
+    /**
+     * @param definition A listener definition
+     * @return Whether this processor was given a method of the definition
+     */
+    final boolean wasGiven(BeanDefinition<?> definition) {
+        return givenDefinitions.contains(definition);
+    }
+
+    /**
+     * @return The listeners this processor registered, by identity
+     */
+    final Set<io.micronaut.jms.listener.JMSListener> registeredListeners() {
+        synchronized (registeredListeners) {
+            Set<io.micronaut.jms.listener.JMSListener> copy = Collections.newSetFromMap(new IdentityHashMap<>());
+            copy.addAll(registeredListeners);
+            return copy;
+        }
+    }
 
     private void validateArguments(ExecutableMethod<?, ?> method) {
         Stream.of(method.getArguments())
@@ -308,6 +345,7 @@ public abstract class AbstractJMSListenerMethodProcessor<T extends Annotation>
                     transacted, acknowledgeMode, listener, executor, true, messageSelector, subscription, consumers)) {
                 registeredListener.addSuccessHandlers(successHandlers);
                 registeredListener.addErrorHandlers(errorHandlers);
+                registeredListeners.add(registeredListener);
             }
         } catch (JMSException e) {
             logger.error("Failed to register listener for destination " + destination, e);
