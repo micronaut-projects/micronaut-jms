@@ -27,6 +27,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
@@ -347,6 +350,46 @@ class ListenerRecoveryTest {
 
         await(() -> broker.sessions.size() == 2 && broker.sessions.get(1).consumers.size() == 1);
         next.shutdown();
+    }
+
+    @Test
+    void anErrorWhoseCallbackOutlastsTheHandOverAndTheAdoptionIsNotLost() throws Exception {
+        StubBroker broker = new StubBroker();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean first = new AtomicBoolean(true);
+        // the exception listener of the application, which takes the whole hand-over to return the first time
+        broker.exceptionListener = e -> {
+            if (first.compareAndSet(true, false)) {
+                entered.countDown();
+                awaitLatch(release);
+            }
+        };
+        JMSListenerRegistry previous = registry(recovery(true, 5, Duration.ofMillis(1)));
+        previous.register(broker.connection, JMSDestinationType.QUEUE, "orders", false, Session.AUTO_ACKNOWLEDGE,
+            message -> { }, null, true, Optional.empty(), null);
+        broker.sessions.get(0).broken = true;
+        Thread provider = new Thread(() -> broker.reportError(SESSION_DIED));
+        provider.start();
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+        JMSListenerRegistry.HandedOver handedOver = previous.handOver(listener -> true);
+        previous.shutdown();
+        JMSListenerRegistry next = registry(recovery(true, 5, Duration.ofMillis(1)));
+        next.adopt(handedOver);
+        release.countDown();
+        provider.join(5000);
+
+        await(() -> broker.sessions.size() == 2 && broker.sessions.get(1).consumers.size() == 1);
+        next.shutdown();
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            latch.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @Test
