@@ -24,16 +24,20 @@ import io.micronaut.context.annotation.ConfigurationReader;
 import io.micronaut.context.annotation.Property;
 import io.micronaut.context.annotation.Requires;
 import io.micronaut.context.annotation.Value;
+import io.micronaut.context.env.DefaultPropertyPlaceholderResolver;
 import io.micronaut.context.env.DevelopmentActive;
 import io.micronaut.context.event.ApplicationEventListener;
+import io.micronaut.context.exceptions.ConfigurationException;
 import io.micronaut.context.reload.BeanRetentionPolicy;
 import io.micronaut.context.reload.ClassChange;
 import io.micronaut.context.reload.ClassChangeEvent;
 import io.micronaut.context.reload.ReloadStrategy;
 import io.micronaut.core.annotation.AnnotationMetadata;
 import io.micronaut.core.annotation.Internal;
+import io.micronaut.core.convert.ConversionService;
 import io.micronaut.core.type.Argument;
 import io.micronaut.core.util.StringUtils;
+import io.micronaut.core.value.MapPropertyResolver;
 import io.micronaut.core.value.PropertyResolver;
 import io.micronaut.inject.BeanDefinition;
 import io.micronaut.inject.BeanDefinitionReference;
@@ -56,10 +60,10 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static io.micronaut.jms.sqs.configuration.properties.SqsConfigurationProperties.PREFIX;
@@ -117,8 +121,11 @@ final class DevelopmentSqsRetentionPolicy implements BeanRetentionPolicy, Applic
     /**
      * A placeholder of a {@code @Value}: the property it names comes before a default.
      */
-    private static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{([^}]+)}");
-    private static final Pattern ESCAPED_DEFAULT = Pattern.compile("(.+)?:`([^`]+?)`");
+    /**
+     * Splits a value into its placeholders as the environment does, without resolving them.
+     */
+    private static final DefaultPropertyPlaceholderResolver PLACEHOLDERS =
+        new DefaultPropertyPlaceholderResolver(new MapPropertyResolver(Map.of()), ConversionService.SHARED);
 
     private final BeanContext beanContext;
     private final Predicate<Class<?>> isApplicationClass;
@@ -282,43 +289,34 @@ final class DevelopmentSqsRetentionPolicy implements BeanRetentionPolicy, Applic
         if (value.contains("#{")) {
             return "the expression [" + value + "]";
         }
-        Matcher placeholder = PLACEHOLDER.matcher(value);
-        while (placeholder.find()) {
-            for (String name : placeholderProperties(placeholder.group(1))) {
-                if (!isReleasing(name) && !isUnder(name, ownPrefix)) {
-                    return "the property [" + name + "]";
-                }
+        List<String> properties;
+        try {
+            properties = placeholderProperties(value);
+        } catch (ConfigurationException _) {
+            return "the value [" + value + "]";
+        }
+        for (String name : properties) {
+            if (!isReleasing(name) && !isUnder(name, ownPrefix)) {
+                return "the property [" + name + "]";
             }
         }
         return null;
     }
 
     /**
-     * The properties a placeholder reads, as Micronaut resolves it: in {@code ${a:b:c}} it looks {@code a} up, then
-     * {@code b}, and only the last segment is a default value; with a default quoted in backticks, what precedes it is
-     * one expression.
+     * The properties the placeholders of a value read, as the environment resolves them: in {@code ${a:b:c}} it looks
+     * {@code a} up, then {@code b}.
+     *
+     * @param value The value
+     * @return The properties
+     * @throws ConfigurationException if a placeholder is incomplete
      */
-    static List<String> placeholderProperties(String placeholder) {
+    static List<String> placeholderProperties(String value) {
         List<String> properties = new ArrayList<>();
-        String rest = placeholder;
-        while (rest != null) {
-            Matcher escaped = ESCAPED_DEFAULT.matcher(rest);
-            String expression;
-            String defaultValue = null;
-            boolean literal = false;
-            if (escaped.find()) {
-                expression = escaped.group(1);
-                literal = true;
-            } else {
-                int colon = rest.indexOf(':');
-                expression = colon < 0 ? rest : rest.substring(0, colon);
-                defaultValue = colon < 0 ? null : rest.substring(colon + 1);
+        for (DefaultPropertyPlaceholderResolver.Segment segment : PLACEHOLDERS.buildSegments(value)) {
+            if (segment instanceof DefaultPropertyPlaceholderResolver.PlaceholderSegment placeholder) {
+                properties.addAll(placeholder.getExpressions());
             }
-            if (expression != null && !expression.isBlank()) {
-                properties.add(expression.trim());
-            }
-            rest = !literal && defaultValue != null
-                && (defaultValue.indexOf(':') > -1 || ESCAPED_DEFAULT.matcher(defaultValue).find()) ? defaultValue : null;
         }
         return properties;
     }

@@ -21,11 +21,13 @@ import io.micronaut.context.ConfigurableBeanContext;
 import io.micronaut.context.event.BeanCreatedEventListener;
 import io.micronaut.context.event.BeanInitializedEventListener;
 import io.micronaut.core.annotation.Internal;
-import io.micronaut.core.io.service.SoftServiceLoader;
 import io.micronaut.core.type.Argument;
 import io.micronaut.inject.BeanDefinition;
 import io.micronaut.inject.BeanDefinitionReference;
+import io.micronaut.inject.QualifiedBeanType;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -54,6 +56,7 @@ import java.util.function.Predicate;
 @Internal
 final class ApplicationListeners {
 
+    private static final Logger LOG = LoggerFactory.getLogger(ApplicationListeners.class);
     private static final List<Class<?>> LISTENER_TYPES = List.of(BeanCreatedEventListener.class, BeanInitializedEventListener.class);
 
     private final BeanContext beanContext;
@@ -78,11 +81,12 @@ final class ApplicationListeners {
                          Collection<BeanDefinition<?>> changed, Collection<String> unreadable) {
         this.beanContext = beanContext;
         List<Listener> found = new ArrayList<>();
-        // every reference of the classpath: the context forgets one once a condition of it fails
-        @SuppressWarnings("rawtypes")
-        List<BeanDefinitionReference> references = new ArrayList<>();
-        SoftServiceLoader.load(BeanDefinitionReference.class, beanContext.getClassLoader())
-            .collectAll(references, BeanDefinitionReference::isPresent);
+        List<BeanDefinitionReference<?>> references = references(beanContext);
+        if (references == null) {
+            // any of them may be a listener of any bean
+            found.add(new Listener("of the unreadable bean definitions of the context", Object.class));
+            references = List.of();
+        }
         for (Class<?> listenerType : LISTENER_TYPES) {
             for (BeanDefinition<?> definition : beanContext.getBeanDefinitions(listenerType)) {
                 Class<?> type = definition.getBeanType();
@@ -96,7 +100,7 @@ final class ApplicationListeners {
             }
             // disabled for now, by a condition on the configuration for instance, which the restart may change: it may
             // customize the beans of the next context
-            for (BeanDefinitionReference<?> reference : (List<BeanDefinitionReference<?>>) (List<?>) references) {
+            for (BeanDefinitionReference<?> reference : references) {
                 BeanDefinition<?> definition = applicationListener(beanContext, reference, listenerType, isApplicationClass);
                 if (definition != null) {
                     found.add(listener(definition, listenerType));
@@ -113,6 +117,28 @@ final class ApplicationListeners {
             found.add(new Listener(className, Object.class));
         }
         this.listeners = List.copyOf(found);
+    }
+
+    /**
+     * Every reference the context was given, as it read them: the context forgets one once a condition of it fails.
+     *
+     * @return The references, or {@code null} if they cannot be read
+     */
+    private static @Nullable List<BeanDefinitionReference<?>> references(BeanContext beanContext) {
+        try {
+            Predicate<QualifiedBeanType<?>> beans = beanContext.getBeansPredicate();
+            List<BeanDefinitionReference<?>> references = new ArrayList<>();
+            for (BeanDefinitionReference<?> reference : beanContext.getContextConfiguration().getBeanDefinitionsProvider()
+                .provide(beanContext.getClassLoader())) {
+                if (beans == null || beans.test(reference)) {
+                    references.add(reference);
+                }
+            }
+            return references;
+        } catch (RuntimeException | LinkageError e) {
+            LOG.debug("Unable to read the bean definition references of the context: {}", e.getMessage(), e);
+            return null;
+        }
     }
 
     /**

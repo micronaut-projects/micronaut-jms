@@ -2,12 +2,15 @@ package io.micronaut.jms.sqs.configuration;
 
 import com.amazon.sqs.javamessaging.SQSConnectionFactory;
 import io.micronaut.context.ApplicationContext;
+import io.micronaut.context.ApplicationContextBuilder;
 import io.micronaut.context.BeanRegistration;
+import io.micronaut.context.DefaultBeanDefinitionsProvider;
 import io.micronaut.context.reload.BeanRetentionPolicy.Decision;
 import io.micronaut.context.reload.ClassChange;
 import io.micronaut.context.reload.ClassChangeEvent;
 import io.micronaut.context.reload.ReloadStrategy;
 import io.micronaut.inject.BeanDefinition;
+import io.micronaut.inject.BeanDefinitionReference;
 import io.micronaut.jms.pool.JMSConnectionPool;
 import jakarta.jms.ConnectionFactory;
 import org.junit.jupiter.api.Test;
@@ -20,6 +23,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -113,14 +118,14 @@ class DevelopmentSqsRetentionPolicyTest {
 
     @Test
     void everySegmentOfAPlaceholderButTheDefaultValueIsAProperty() {
-        assertEquals(List.of("aws.region"), DevelopmentSqsRetentionPolicy.placeholderProperties("aws.region"));
-        assertEquals(List.of("aws.region"), DevelopmentSqsRetentionPolicy.placeholderProperties("aws.region:us-east-1"));
+        assertEquals(List.of("aws.region"), DevelopmentSqsRetentionPolicy.placeholderProperties("${aws.region}"));
+        assertEquals(List.of("aws.region"), DevelopmentSqsRetentionPolicy.placeholderProperties("${aws.region:us-east-1}"));
         assertEquals(List.of("aws.region", "custom.region"),
-            DevelopmentSqsRetentionPolicy.placeholderProperties("aws.region:custom.region:us-east-1"));
-        assertEquals(List.of("aws.endpoint"), DevelopmentSqsRetentionPolicy.placeholderProperties("aws.endpoint:`http://localhost:4566`"));
+            DevelopmentSqsRetentionPolicy.placeholderProperties("${aws.region:custom.region:us-east-1}"));
+        assertEquals(List.of("aws.endpoint"), DevelopmentSqsRetentionPolicy.placeholderProperties("${aws.endpoint:`http://localhost:4566`}"));
         // as Micronaut resolves it, what precedes a quoted default is one expression
         assertEquals(List.of("aws.endpoint:custom.endpoint"),
-            DevelopmentSqsRetentionPolicy.placeholderProperties("aws.endpoint:custom.endpoint:`http://localhost:4566`"));
+            DevelopmentSqsRetentionPolicy.placeholderProperties("${aws.endpoint:custom.endpoint:`http://localhost:4566`}"));
     }
 
     @Test
@@ -131,6 +136,24 @@ class DevelopmentSqsRetentionPolicyTest {
             DevelopmentSqsRetentionPolicy policy = new DevelopmentSqsRetentionPolicy(context, type -> type == ApplicationBuilderListener.class);
             assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SqsClientBuilder.class))));
             assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SqsClient.class))));
+        }
+    }
+
+    @Test
+    void theListenersAreReadFromTheBeanDefinitionsTheContextWasGiven() {
+        Predicate<BeanDefinitionReference<?>> listener = reference -> reference.getBeanDefinitionName().contains("ApplicationBuilderListener");
+        // a provider of its own, which leaves the listener out, as a classpath scan would not
+        try (ApplicationContext context = developmentContext(Map.of("aws.region", "us-east-1"),
+            builder -> builder.beanDefinitionsProvider(classLoader -> new DefaultBeanDefinitionsProvider().provide(classLoader).stream()
+                .filter(listener.negate()).toList()))) {
+            DevelopmentSqsRetentionPolicy policy = new DevelopmentSqsRetentionPolicy(context, type -> type == ApplicationBuilderListener.class);
+            assertEquals(Decision.ABSTAIN, policy.decide(registration(context, context.getBean(SqsClientBuilder.class))));
+        }
+        // and the predicate that narrows the beans of the context
+        try (ApplicationContext context = developmentContext(Map.of("aws.region", "us-east-1"),
+            builder -> builder.beansPredicate(type -> !(type instanceof BeanDefinitionReference<?> reference && listener.test(reference))))) {
+            DevelopmentSqsRetentionPolicy policy = new DevelopmentSqsRetentionPolicy(context, type -> type == ApplicationBuilderListener.class);
+            assertEquals(Decision.ABSTAIN, policy.decide(registration(context, context.getBean(SqsClientBuilder.class))));
         }
     }
 
@@ -208,12 +231,17 @@ class DevelopmentSqsRetentionPolicyTest {
     }
 
     private static ApplicationContext developmentContext(Map<String, Object> properties) {
+        return developmentContext(properties, builder -> builder);
+    }
+
+    private static ApplicationContext developmentContext(Map<String, Object> properties,
+                                                         UnaryOperator<ApplicationContextBuilder> customizer) {
         Map<String, Object> all = new HashMap<>(properties);
         all.put("micronaut.dev.enabled", true);
         all.put("micronaut.jms.sqs.enabled", true);
-        return ApplicationContext.builder()
+        return customizer.apply(ApplicationContext.builder()
             .properties(all)
-            .beanDependencyTrackingEnabled(true)
+            .beanDependencyTrackingEnabled(true))
             .start();
     }
 
