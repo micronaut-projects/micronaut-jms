@@ -51,6 +51,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
@@ -443,6 +444,30 @@ public class JMSListenerRegistry {
         }
     }
 
+    /**
+     * Waits for the checks of sessions scheduled so far, and those they schedule, to end: for the tests.
+     *
+     * @param timeout How long to wait at most
+     * @throws Exception if the wait fails or times out
+     */
+    void awaitChecks(Duration timeout) throws Exception {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        do {
+            ScheduledExecutorService executor;
+            synchronized (this) {
+                executor = recoveryExecutor;
+            }
+            if (executor != null) {
+                // one thread: the checks scheduled before run first
+                executor.submit(() -> { }).get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            }
+            if (recovering.isEmpty()) {
+                return;
+            }
+        } while (System.nanoTime() < deadline);
+        throw new TimeoutException("The checks of the sessions did not end");
+    }
+
     private synchronized ScheduledExecutorService recoveryExecutor() {
         if (shutdown) {
             throw new RejectedExecutionException("The listener registry shut down");
@@ -679,7 +704,7 @@ public class JMSListenerRegistry {
         }
         HandOverErrors kept = handOverErrors.computeIfAbsent(errors.connection, HandOverErrors::install);
         if (kept != null && !errors.handOvers.contains(kept)) {
-            errors.handOvers.removeIf(handOver -> handOver.isSpent(Collections.newSetFromMap(new IdentityHashMap<>())));
+            errors.handOvers.removeIf(HandOverErrors::isSpent);
             errors.handOvers.add(kept);
         }
         return errors.connection;
@@ -856,6 +881,18 @@ public class JMSListenerRegistry {
         Set<ExceptionListener> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         while (current instanceof ChainedExceptionListener chained && visited.add(chained)) {
             if (chained.previous() == removed) {
+                // a callback of the provider that read the exception listener in front no longer reaches the one taken
+                // out: the one in front gives the errors to the hand-overs it gave them to. Before the one in front
+                // forwards past it, as a callback reads where it forwards to before the hand-overs it gives errors to
+                List<HandOverErrors> relays = chained.handOvers();
+                // a hand-over gives the errors on to those it relays itself
+                List<HandOverErrors> taken = removed instanceof HandOverErrors handOver ? List.of(handOver) : removed.handOvers();
+                for (HandOverErrors relayed : taken) {
+                    if (relayed != chained && !relays.contains(relayed)) {
+                        relays.add(relayed);
+                    }
+                }
+                relays.removeIf(HandOverErrors::isSpent);
                 chained.previous(removed.previous());
                 return;
             }
@@ -874,22 +911,30 @@ public class JMSListenerRegistry {
         void previous(@Nullable ExceptionListener previous);
 
         /**
+         * @return The hand-overs this gives the errors it receives to, which give them on to the registries that adopted
+         * their listeners: those that took listeners of this registry, and those of the exception listeners taken out
+         * from behind this, which a callback of the provider that read this would no longer reach
+         */
+        List<HandOverErrors> handOvers();
+
+        /**
          * Receives an error that the exception listener of a registry in front of this forwards, rather than one the
          * provider reports to this: that registry, and those it reached, have already heard it.
          *
          * @param exception The error
          * @param heard The exception listeners of registries that heard the error already
          */
-        void forwarded(JMSException exception, Set<ConnectionErrors> heard);
+        void forwarded(JMSException exception, Set<ChainedExceptionListener> heard);
 
         /**
          * Forwards the error to the exception listener that was set before.
          *
+         * @param next The exception listener that was set before, as it was read before the error was given to the
+         * hand-overs
          * @param exception The error
          * @param heard The exception listeners of registries that heard the error already
          */
-        default void forward(JMSException exception, Set<ConnectionErrors> heard) {
-            ExceptionListener next = previous();
+        static void forward(@Nullable ExceptionListener next, JMSException exception, Set<ChainedExceptionListener> heard) {
             if (next instanceof ChainedExceptionListener chained) {
                 chained.forwarded(exception, heard);
             } else if (next != null) {
@@ -934,12 +979,17 @@ public class JMSListenerRegistry {
         }
 
         @Override
+        public List<HandOverErrors> handOvers() {
+            return handOvers;
+        }
+
+        @Override
         public void onException(JMSException exception) {
             receive(exception, Collections.newSetFromMap(new IdentityHashMap<>()));
         }
 
         @Override
-        public void forwarded(JMSException exception, Set<ConnectionErrors> heard) {
+        public void forwarded(JMSException exception, Set<ChainedExceptionListener> heard) {
             receive(exception, heard);
         }
 
@@ -947,12 +997,15 @@ public class JMSListenerRegistry {
          * @param heard The exception listeners of registries that heard the error already: those in front of this, which
          * forwarded it, and those it reached through hand-overs
          */
-        private void receive(JMSException exception, Set<ConnectionErrors> heard) {
+        private void receive(JMSException exception, Set<ChainedExceptionListener> heard) {
             // before the exception listener set before, which may take as long as it likes: a hand-over meanwhile
             // would take the listeners of this connection before they hear of the error. The hand-overs are read after
             // the listeners, so that a listener a hand-over took is in either
+            // where it forwards to is read first: an exception listener taken out from behind this has given its
+            // hand-overs to this by the time this forwards past it
+            ExceptionListener next = previous.get();
             hear(exception, heard);
-            forward(exception, heard);
+            ChainedExceptionListener.forward(next, exception, heard);
         }
 
         /**
@@ -962,7 +1015,7 @@ public class JMSListenerRegistry {
          * @param heard The exception listeners of registries that heard the error already, which a listener handed back
          * to a registry it was taken from would reach again
          */
-        private void hear(JMSException exception, Set<ConnectionErrors> heard) {
+        private void hear(JMSException exception, Set<ChainedExceptionListener> heard) {
             if (!heard.add(this)) {
                 return;
             }
@@ -1008,6 +1061,11 @@ public class JMSListenerRegistry {
          * relays it to the hand-overs that took them from there
          */
         private @Nullable ConnectionErrors adopter;
+        /**
+         * The hand-overs of the exception listeners taken out from behind this, which an error reaching this still goes
+         * to.
+         */
+        private final List<HandOverErrors> handOvers = new CopyOnWriteArrayList<>();
 
         private HandOverErrors(@Nullable ExceptionListener previous) {
             this.previous = new AtomicReference<>(previous);
@@ -1021,6 +1079,11 @@ public class JMSListenerRegistry {
         @Override
         public void previous(@Nullable ExceptionListener previous) {
             this.previous.set(previous);
+        }
+
+        @Override
+        public List<HandOverErrors> handOvers() {
+            return handOvers;
         }
 
         private static @Nullable HandOverErrors install(Connection connection) {
@@ -1066,15 +1129,17 @@ public class JMSListenerRegistry {
         @Override
         public void onException(JMSException exception) {
             // before the exception listener set before, which may take as long as it likes
-            Set<ConnectionErrors> heard = Collections.newSetFromMap(new IdentityHashMap<>());
+            Set<ChainedExceptionListener> heard = Collections.newSetFromMap(new IdentityHashMap<>());
+            ExceptionListener next = previous.get();
             keep(exception, heard);
-            forward(exception, heard);
+            ChainedExceptionListener.forward(next, exception, heard);
         }
 
         @Override
-        public void forwarded(JMSException exception, Set<ConnectionErrors> heard) {
+        public void forwarded(JMSException exception, Set<ChainedExceptionListener> heard) {
+            ExceptionListener next = previous.get();
             keep(exception, heard);
-            forward(exception, heard);
+            ChainedExceptionListener.forward(next, exception, heard);
         }
 
         /**
@@ -1085,7 +1150,10 @@ public class JMSListenerRegistry {
          * @param exception The error
          * @param heard The exception listeners of registries that heard the error already
          */
-        private void keep(JMSException exception, Set<ConnectionErrors> heard) {
+        private void keep(JMSException exception, Set<ChainedExceptionListener> heard) {
+            if (!heard.add(this)) {
+                return;
+            }
             ConnectionErrors late;
             synchronized (this) {
                 late = adopter;
@@ -1096,16 +1164,29 @@ public class JMSListenerRegistry {
             if (late != null) {
                 late.hear(exception, heard);
             }
+            for (HandOverErrors relayed : handOvers) {
+                relayed.keep(exception, heard);
+            }
         }
 
         /**
          * Whether this leads no error to a registry that listens to the connection any more: then the exception listener
          * of a registry that keeps on running need not keep it, nor the registries it leads to.
          *
+         * @return Whether it is spent
+         */
+        private boolean isSpent() {
+            return isSpent(Collections.newSetFromMap(new IdentityHashMap<>()));
+        }
+
+        /**
          * @param seen The hand-overs looked at already, as a listener handed back leads to one again
          * @return Whether it is spent
          */
         private boolean isSpent(Set<HandOverErrors> seen) {
+            if (!seen.add(this)) {
+                return true;
+            }
             ConnectionErrors next;
             synchronized (this) {
                 if (!claimed) {
@@ -1113,14 +1194,15 @@ public class JMSListenerRegistry {
                 }
                 next = adopter;
             }
-            if (next == null || !seen.add(this)) {
-                return true;
-            }
-            if (!next.retired) {
+            if (next != null && (!next.retired || !allSpent(next.handOvers, seen))) {
                 return false;
             }
-            for (HandOverErrors relayed : next.handOvers) {
-                if (!relayed.isSpent(seen)) {
+            return allSpent(handOvers, seen);
+        }
+
+        private static boolean allSpent(List<HandOverErrors> handOvers, Set<HandOverErrors> seen) {
+            for (HandOverErrors handOver : handOvers) {
+                if (!handOver.isSpent(seen)) {
                     return false;
                 }
             }
