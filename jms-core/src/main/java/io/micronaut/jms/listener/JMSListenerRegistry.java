@@ -41,7 +41,6 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -49,8 +48,10 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
@@ -104,6 +105,11 @@ public class JMSListenerRegistry {
     private final JMSListenerRecoveryConfiguration recoveryConfiguration;
     private final Map<Connection, ConnectionErrors> connectionErrors = Collections.synchronizedMap(new IdentityHashMap<>());
     private final Set<JMSListener> recovering = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+    /**
+     * The errors reported for listeners whose session was being checked, which check it again once the check ends:
+     * guarded by {@link #recovering}.
+     */
+    private final Map<JMSListener, JMSException> reportedDuringCheck = new IdentityHashMap<>();
     private @Nullable ScheduledExecutorService recoveryExecutor;
     private boolean shutdown;
 
@@ -309,7 +315,7 @@ public class JMSListenerRegistry {
      * and gives the connection its previous exception listener back once it has no more listeners.
      */
     private void stopListeningForErrors(JMSListener listener) {
-        recovering.remove(listener);
+        forgetCheck(listener);
         synchronized (connectionErrors) {
             for (ConnectionErrors errors : connectionErrors.values()) {
                 if (errors.consumers.remove(listener) && errors.consumers.isEmpty()) {
@@ -333,7 +339,7 @@ public class JMSListenerRegistry {
      */
     void recover(JMSListener listener, JMSException error, int attempt) {
         if (!listeners.contains(listener)) {
-            recovering.remove(listener);
+            forgetCheck(listener);
             return;
         }
         if (attempt == 1) {
@@ -341,7 +347,7 @@ public class JMSListenerRegistry {
                 // for example a rejected asynchronous send, which ActiveMQ reports on a connection that still works
                 LOGGER.debug("The session of the listener of {} still works after the JMS provider reported: {}",
                     listener, error.getMessage());
-                recovering.remove(listener);
+                endCheck(listener);
                 return;
             }
             if (LOGGER.isWarnEnabled()) {
@@ -353,7 +359,7 @@ public class JMSListenerRegistry {
             if (listener.recreateSession()) {
                 LOGGER.info("Recreated the session of the listener of {} (attempt {})", listener, attempt);
             }
-            recovering.remove(listener);
+            endCheck(listener);
         } catch (JMSException | RuntimeException e) {
             Duration delay = delay(attempt);
             logFailedAttempt(listener, attempt, delay, e);
@@ -396,7 +402,44 @@ public class JMSListenerRegistry {
             recoveryExecutor().schedule(recovery, delay.toMillis(), TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException _) {
             // the registry shut down
+            forgetCheck(listener);
+        }
+    }
+
+    /**
+     * Checks the session of the listener after the provider reported an error, off the thread of the provider, which
+     * may be the one that delivers messages to the listener. If a check is already under way, the error is kept, and
+     * the session is checked again once it ends: the error may have come after the check found the session working.
+     */
+    private void checkSession(JMSListener listener, JMSException error) {
+        synchronized (recovering) {
+            if (!recovering.add(listener)) {
+                reportedDuringCheck.put(listener, error);
+                return;
+            }
+        }
+        schedule(() -> recover(listener, error, 1), Duration.ZERO, listener);
+    }
+
+    /**
+     * Ends the check of the session of the listener, unless an error was reported meanwhile, which checks it again.
+     */
+    private void endCheck(JMSListener listener) {
+        JMSException reported;
+        synchronized (recovering) {
+            reported = reportedDuringCheck.remove(listener);
+            if (reported == null) {
+                recovering.remove(listener);
+                return;
+            }
+        }
+        schedule(() -> recover(listener, reported, 1), Duration.ZERO, listener);
+    }
+
+    private void forgetCheck(JMSListener listener) {
+        synchronized (recovering) {
             recovering.remove(listener);
+            reportedDuringCheck.remove(listener);
         }
     }
 
@@ -577,24 +620,69 @@ public class JMSListenerRegistry {
     @Internal
     public HandedOver handOver(Predicate<JMSListener> selected) {
         List<JMSListener> taken = new ArrayList<>();
+        Map<JMSListener, Connection> listenedTo = new IdentityHashMap<>();
+        Map<Connection, HandOverErrors> handOverErrors = new IdentityHashMap<>();
+        Set<JMSListener> wasRecovering = Collections.newSetFromMap(new IdentityHashMap<>());
         synchronized (listeners) {
-            for (Iterator<JMSListener> iterator = listeners.iterator(); iterator.hasNext(); ) {
-                JMSListener listener = iterator.next();
+            for (JMSListener listener : listeners) {
                 if (selected.test(listener)) {
-                    iterator.remove();
                     taken.add(listener);
                 }
             }
+            for (JMSListener listener : taken) {
+                // until another registry adopts the listener, an exception listener keeps the errors of its connection,
+                // which neither registry hears, including those that reach the exception listener of this registry
+                // from now on. Set while the listener is still here: an error reported before has started a
+                // recovery, which the registry that adopts it goes on with
+                Connection connection = keepErrors(listener, handOverErrors);
+                if (connection != null) {
+                    listenedTo.put(listener, connection);
+                }
+                if (recovering.contains(listener)) {
+                    wasRecovering.add(listener);
+                }
+            }
+            listeners.removeAll(taken);
         }
         List<HandedOver.Entry> entries = new ArrayList<>(taken.size());
         for (JMSListener listener : taken) {
-            entries.add(new HandedOver.Entry(listener, pooledConnections.remove(listener),
-                dedicatedConnections.remove(listener), connectionListenedTo(listener)));
             // a recovery this registry scheduled stops at its next attempt, as the listener is no longer here: the
-            // registry that adopts it checks its session
+            // registry that adopts it goes on
             stopListeningForErrors(listener);
+            Connection connection = listenedTo.get(listener);
+            entries.add(new HandedOver.Entry(listener, pooledConnections.remove(listener),
+                dedicatedConnections.remove(listener), connection, connection == null ? null : handOverErrors.get(connection),
+                wasRecovering.contains(listener)));
         }
         return new HandedOver(entries);
+    }
+
+    /**
+     * Leaves an exception listener on the connection whose errors the listener checks its session on, which keeps them
+     * until another registry adopts the listener, and lets the exception listener of this registry give it the errors
+     * that a callback of the provider started before brings.
+     *
+     * @return The connection, or {@code null} if the listener checks its session on no connection
+     */
+    private @Nullable Connection keepErrors(JMSListener listener, Map<Connection, HandOverErrors> handOverErrors) {
+        ConnectionErrors errors = null;
+        synchronized (connectionErrors) {
+            for (ConnectionErrors candidate : connectionErrors.values()) {
+                if (candidate.consumers.contains(listener)) {
+                    errors = candidate;
+                    break;
+                }
+            }
+        }
+        if (errors == null) {
+            return null;
+        }
+        HandOverErrors kept = handOverErrors.computeIfAbsent(errors.connection, HandOverErrors::install);
+        if (kept != null && !errors.handOvers.contains(kept)) {
+            errors.handOvers.add(kept);
+            kept.sources.add(errors.handOvers);
+        }
+        return errors.connection;
     }
 
     /**
@@ -611,14 +699,22 @@ public class JMSListenerRegistry {
         // are stopped at once
         synchronized (this) {
             if (!shutdown) {
-                handedOver.entries.forEach(this::adopt);
+                // every listener first, so that the exception listener of each connection checks all of its listeners
+                // before the one the hand-over left stops keeping the errors
+                handedOver.entries.forEach(this::take);
+                Map<HandOverErrors, JMSException> reported = new IdentityHashMap<>();
+                for (HandedOver.Entry entry : handedOver.entries) {
+                    JMSException error = entry.handOverErrors == null ? null
+                        : reported.computeIfAbsent(entry.handOverErrors, errors -> claim(errors, entry.listenedTo));
+                    checkAdopted(entry, error);
+                }
                 return;
             }
         }
         handedOver.stop();
     }
 
-    private void adopt(HandedOver.Entry entry) {
+    private void take(HandedOver.Entry entry) {
         listeners.add(entry.listener);
         if (entry.pooled != null) {
             pooledConnections.put(entry.listener, entry.pooled);
@@ -627,26 +723,52 @@ public class JMSListenerRegistry {
             dedicatedConnections.put(entry.listener, entry.dedicated);
         }
         if (entry.listenedTo != null && recoveryConfiguration.isEnabled()) {
+            // in front of the exception listener the hand-over left, which still keeps the errors until it is claimed
             listenForErrors(entry.listenedTo, entry.listener);
-            if (recovering.add(entry.listener)) {
-                // the previous registry may have been recovering its session, and an error reported between the
-                // hand-over and now reached neither registry: the session is checked, and recreated if it failed, as
-                // the provider may report nothing more
-                JMSException error = new JMSException("The listener was handed over to another registry");
-                schedule(() -> recover(entry.listener, error, 1), Duration.ZERO, entry.listener);
-            }
         }
     }
 
-    private @Nullable Connection connectionListenedTo(JMSListener listener) {
+    /**
+     * Takes the exception listener a hand-over left off the connection, and returns the first error it kept: one
+     * that reaches it afterwards lets the listeners of the connection here check their session.
+     */
+    private @Nullable JMSException claim(HandOverErrors handOverErrors, Connection connection) {
+        ConnectionErrors errors;
+        synchronized (connectionErrors) {
+            errors = connectionErrors.get(connection);
+        }
+        handOverErrors.detach(connection);
+        return handOverErrors.claim(errors == null ? null : errors::checkSessions);
+    }
+
+    /**
+     * Checks the session of a listener adopted here if an error was reported while no registry listened to its
+     * connection, if the registry that handed it over was recovering it, or if nothing kept the errors meanwhile. Its
+     * session is not probed otherwise, as it may be delivering a message on the thread of the provider.
+     */
+    private void checkAdopted(HandedOver.Entry entry, @Nullable JMSException reported) {
+        if (entry.listenedTo == null || !recoveryConfiguration.isEnabled()) {
+            return;
+        }
+        if (reported != null) {
+            checkSession(entry.listener, reported);
+        } else if (entry.recovering) {
+            checkSession(entry.listener, new JMSException("The session of the listener was being recovered when it was handed over"));
+        } else if (entry.handOverErrors == null || !listensForErrors(entry.listener)) {
+            // an error may have been missed, and may be missed from now on: the session is checked once
+            checkSession(entry.listener, new JMSException("The errors of the connection of the listener were not kept while it was handed over"));
+        }
+    }
+
+    private boolean listensForErrors(JMSListener listener) {
         synchronized (connectionErrors) {
             for (ConnectionErrors errors : connectionErrors.values()) {
                 if (errors.consumers.contains(listener)) {
-                    return errors.connection;
+                    return true;
                 }
             }
         }
-        return null;
+        return false;
     }
 
     /**
@@ -671,7 +793,10 @@ public class JMSListenerRegistry {
         listeners.clear();
         pooledConnections.clear();
         dedicatedConnections.clear();
-        recovering.clear();
+        synchronized (recovering) {
+            recovering.clear();
+            reportedDuringCheck.clear();
+        }
         List<ConnectionErrors> listened;
         synchronized (connectionErrors) {
             listened = new ArrayList<>(connectionErrors.values());
@@ -715,14 +840,54 @@ public class JMSListenerRegistry {
     }
 
     /**
+     * An exception listener of this registry, which forwards the errors to the exception listener that was set before.
+     */
+    private sealed interface ChainedExceptionListener extends ExceptionListener permits ConnectionErrors, HandOverErrors {
+
+        @Nullable ExceptionListener previous();
+
+        void previous(@Nullable ExceptionListener previous);
+    }
+
+    /**
+     * Takes the exception listener out of those of the connection: where the exception listeners of registries, set in
+     * front of it by hand-overs and adoptions, forward to it, the one in front forwards to what it forwarded to.
+     *
+     * @param connection The connection
+     * @param removed The exception listener to take out
+     * @throws JMSException if the provider fails to give or set the exception listener of the connection
+     */
+    private static void unlink(Connection connection, ChainedExceptionListener removed) throws JMSException {
+        ExceptionListener current = connection.getExceptionListener();
+        if (current == removed) {
+            connection.setExceptionListener(removed.previous());
+            return;
+        }
+        Set<ExceptionListener> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        while (current instanceof ChainedExceptionListener chained && visited.add(chained)) {
+            if (chained.previous() == removed) {
+                chained.previous(removed.previous());
+                return;
+            }
+            current = chained.previous();
+        }
+        // otherwise another exception listener replaced it, and may forward to it
+    }
+
+    /**
      * The exception listener of a connection, which forwards the errors to the exception listener that was set before
      * and lets the listeners of the connection check their session.
      */
-    private final class ConnectionErrors implements ExceptionListener {
+    private final class ConnectionErrors implements ChainedExceptionListener {
 
         private final Connection connection;
-        private final @Nullable ExceptionListener previous;
+        private volatile @Nullable ExceptionListener previous;
         private final Set<JMSListener> consumers = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+        /**
+         * The exception listeners hand-overs left for listeners taken from this one, which an error reaching this
+         * still goes to.
+         */
+        private final List<HandOverErrors> handOvers = new CopyOnWriteArrayList<>();
 
         private ConnectionErrors(Connection connection, @Nullable ExceptionListener previous) {
             this.connection = connection;
@@ -730,13 +895,26 @@ public class JMSListenerRegistry {
         }
 
         @Override
+        public @Nullable ExceptionListener previous() {
+            return previous;
+        }
+
+        @Override
+        public void previous(@Nullable ExceptionListener previous) {
+            this.previous = previous;
+        }
+
+        @Override
         public void onException(JMSException exception) {
             try {
-                if (previous != null) {
-                    previous.onException(exception);
+                ExceptionListener forwarded = previous;
+                if (forwarded != null) {
+                    forwarded.onException(exception);
                 }
             } finally {
                 checkSessions(exception);
+                // read after the listeners of this connection: one that a hand-over took is in either
+                handOvers.forEach(handOver -> handOver.keep(exception));
             }
         }
 
@@ -746,18 +924,121 @@ public class JMSListenerRegistry {
                 affected = new ArrayList<>(consumers);
             }
             for (JMSListener listener : affected) {
-                if (recovering.add(listener)) {
-                    // off the thread of the provider, which may be the one that delivers messages to the listener
-                    schedule(() -> recover(listener, error, 1), Duration.ZERO, listener);
-                }
+                checkSession(listener, error);
             }
         }
 
         private void restore() {
             try {
-                connection.setExceptionListener(previous);
+                unlink(connection, this);
             } catch (JMSException | RuntimeException e) {
                 LOGGER.debug("Unable to restore the exception listener of connection {}: {}", connection, e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * The exception listener a hand-over leaves on a connection until another registry adopts its listeners: it keeps
+     * the first error the provider reports meanwhile, which neither registry hears, and forwards every error to the
+     * exception listener that was set before. Once the registry that adopts the listeners {@link #claim(Consumer)
+     * claims} it, an error that still reaches it, from a callback the provider had started, goes to that registry.
+     */
+    private static final class HandOverErrors implements ChainedExceptionListener {
+
+        private volatile @Nullable ExceptionListener previous;
+        private @Nullable JMSException reported;
+        private boolean claimed;
+        private @Nullable Consumer<JMSException> adopter;
+        /**
+         * The lists of the exception listeners of registries that give this the errors they receive, which it leaves
+         * once claimed.
+         */
+        private final List<List<HandOverErrors>> sources = new CopyOnWriteArrayList<>();
+
+        private HandOverErrors(@Nullable ExceptionListener previous) {
+            this.previous = previous;
+        }
+
+        @Override
+        public @Nullable ExceptionListener previous() {
+            return previous;
+        }
+
+        @Override
+        public void previous(@Nullable ExceptionListener previous) {
+            this.previous = previous;
+        }
+
+        private static @Nullable HandOverErrors install(Connection connection) {
+            try {
+                HandOverErrors errors = new HandOverErrors(connection.getExceptionListener());
+                connection.setExceptionListener(errors);
+                return errors;
+            } catch (JMSException | RuntimeException e) {
+                LOGGER.debug("Unable to keep the errors of connection {} until its listeners are adopted: {}", connection, e.getMessage());
+                return null;
+            }
+        }
+
+        /**
+         * Takes this off the connection: it gives the connection the exception listener that was set before back, or,
+         * when the exception listener of a registry was set in front of this, lets that one forward to it.
+         */
+        private void detach(Connection connection) {
+            try {
+                unlink(connection, this);
+            } catch (JMSException | RuntimeException e) {
+                LOGGER.debug("Unable to restore the exception listener of connection {}: {}", connection, e.getMessage());
+            }
+        }
+
+        /**
+         * Stops keeping the errors, and returns the first one it kept.
+         *
+         * @param adopter What receives an error that still reaches this, or {@code null}
+         * @return The first error reported meanwhile, or {@code null}
+         */
+        private @Nullable JMSException claim(@Nullable Consumer<JMSException> adopter) {
+            JMSException kept;
+            synchronized (this) {
+                claimed = true;
+                this.adopter = adopter;
+                kept = reported;
+            }
+            // a callback that already reads one of these lists still reaches this, which gives its error to the adopter
+            for (List<HandOverErrors> source : sources) {
+                source.remove(this);
+            }
+            sources.clear();
+            return kept;
+        }
+
+        @Override
+        public void onException(JMSException exception) {
+            try {
+                ExceptionListener forwarded = previous;
+                if (forwarded != null) {
+                    forwarded.onException(exception);
+                }
+            } finally {
+                keep(exception);
+            }
+        }
+
+        /**
+         * Keeps the first error until the registry that adopts the listeners claims it, and gives it the errors
+         * afterwards.
+         */
+        private void keep(JMSException exception) {
+            Consumer<JMSException> late;
+            synchronized (this) {
+                late = adopter;
+                if (!claimed && reported == null) {
+                    reported = exception;
+                }
+            }
+            if (late != null) {
+                late.accept(exception);
             }
         }
     }
@@ -789,6 +1070,12 @@ public class JMSListenerRegistry {
          * registry that held them would have on shutdown.
          */
         private void stop() {
+            for (Entry entry : entries) {
+                if (entry.handOverErrors != null && entry.listenedTo != null) {
+                    entry.handOverErrors.detach(entry.listenedTo);
+                    entry.handOverErrors.claim(null);
+                }
+            }
             Set<PooledObject<?>> released = Collections.newSetFromMap(new IdentityHashMap<>());
             Set<PooledObject<?>> failed = Collections.newSetFromMap(new IdentityHashMap<>());
             Set<Connection> dedicated = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -840,9 +1127,12 @@ public class JMSListenerRegistry {
          * @param pooled The pooled connection to give back once it stops, or {@code null}
          * @param dedicated The dedicated connection to close once it stops, or {@code null}
          * @param listenedTo The connection whose errors make it check its session, or {@code null}
+         * @param handOverErrors The exception listener left on that connection until the listener is adopted, or
+         * {@code null}
+         * @param recovering Whether the registry that handed it over was recovering its session
          */
         private record Entry(JMSListener listener, @Nullable PooledObject<?> pooled, @Nullable Connection dedicated,
-                             @Nullable Connection listenedTo) {
+                             @Nullable Connection listenedTo, @Nullable HandOverErrors handOverErrors, boolean recovering) {
         }
     }
 }
