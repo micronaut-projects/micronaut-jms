@@ -244,7 +244,7 @@ final class DevelopmentJMSReloader {
     private static Class<?> load(String className, ClassLoader loader) {
         try {
             return Class.forName(className, false, loader);
-        } catch (ClassNotFoundException | LinkageError e) {
+        } catch (ClassNotFoundException | LinkageError _) {
             // removed, or not loadable on its own: nothing of the new generation is built from it
             return null;
         }
@@ -302,7 +302,7 @@ final class DevelopmentJMSReloader {
                 }
             }
             return false;
-        } catch (RuntimeException | LinkageError e) {
+        } catch (RuntimeException | LinkageError _) {
             // a method that no longer resolves: what it was is unknown, so it counts
             return true;
         }
