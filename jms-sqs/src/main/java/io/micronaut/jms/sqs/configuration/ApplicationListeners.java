@@ -88,16 +88,7 @@ final class ApplicationListeners {
             references = List.of();
         }
         for (Class<?> listenerType : LISTENER_TYPES) {
-            for (BeanDefinition<?> definition : beanContext.getBeanDefinitions(listenerType)) {
-                Class<?> type = definition.getBeanType();
-                // a listener a factory of the application produces, a lambda for instance, is typed by the interface:
-                // its definition, and the factory that declares it, are of the application
-                if (isApplicationClass.test(type)
-                    || isApplicationClass.test(definition.getClass())
-                    || definition.getDeclaringType().filter(isApplicationClass).isPresent()) {
-                    found.add(listener(definition, listenerType));
-                }
-            }
+            addRunning(found, beanContext, listenerType, isApplicationClass);
             // disabled for now, by a condition on the configuration for instance, which the restart may change: it may
             // customize the beans of the next context
             for (BeanDefinitionReference<?> reference : references) {
@@ -117,6 +108,22 @@ final class ApplicationListeners {
             found.add(new Listener(className, Object.class));
         }
         this.listeners = List.copyOf(found);
+    }
+
+    /**
+     * Adds the listeners of the application that the context runs.
+     */
+    private static void addRunning(List<Listener> found, BeanContext beanContext, Class<?> listenerType,
+                                   Predicate<Class<?>> isApplicationClass) {
+        for (BeanDefinition<?> definition : beanContext.getBeanDefinitions(listenerType)) {
+            // a listener a factory of the application produces, a lambda for instance, is typed by the interface: its
+            // definition, and the factory that declares it, are of the application
+            if (isApplicationClass.test(definition.getBeanType())
+                || isApplicationClass.test(definition.getClass())
+                || definition.getDeclaringType().filter(isApplicationClass).isPresent()) {
+                found.add(listener(definition, listenerType));
+            }
+        }
     }
 
     /**

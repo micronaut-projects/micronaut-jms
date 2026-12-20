@@ -4,6 +4,7 @@ import com.amazon.sqs.javamessaging.SQSConnectionFactory;
 import io.micronaut.context.ApplicationContext;
 import io.micronaut.context.ApplicationContextBuilder;
 import io.micronaut.context.BeanRegistration;
+import io.micronaut.context.BeanDefinitionsProvider;
 import io.micronaut.context.DefaultBeanDefinitionsProvider;
 import io.micronaut.context.reload.BeanRetentionPolicy.Decision;
 import io.micronaut.context.reload.ClassChange;
@@ -18,6 +19,8 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.SqsClientBuilder;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -137,6 +140,32 @@ class DevelopmentSqsRetentionPolicyTest {
             assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SqsClientBuilder.class))));
             assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SqsClient.class))));
         }
+    }
+
+    @Test
+    void aDisabledListenerOfTheBuilderThatOnlyTheProviderOfTheContextSuppliesRefusesTheBuilder() {
+        // the provider gives the reference of the listener as a class of its own, which no scan of the classpath finds
+        BeanDefinitionsProvider provider = classLoader -> new DefaultBeanDefinitionsProvider().provide(classLoader).stream()
+            .map(reference -> reference.getBeanDefinitionName().contains("ApplicationBuilderListener") ? supplied(reference) : reference)
+            .toList();
+        try (ApplicationContext context = developmentContext(Map.of("aws.region", "us-east-1"), builder -> builder.beanDefinitionsProvider(provider))) {
+            // disabled, as test.sqs.builder-listener is not set
+            assertFalse(context.containsBean(ApplicationBuilderListener.class));
+            DevelopmentSqsRetentionPolicy policy = new DevelopmentSqsRetentionPolicy(context, Proxy::isProxyClass);
+            assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SqsClientBuilder.class))));
+            assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SqsClient.class))));
+        }
+    }
+
+    private static BeanDefinitionReference<?> supplied(BeanDefinitionReference<?> reference) {
+        return (BeanDefinitionReference<?>) Proxy.newProxyInstance(DevelopmentSqsRetentionPolicyTest.class.getClassLoader(),
+            new Class<?>[]{BeanDefinitionReference.class}, (proxy, method, args) -> {
+                try {
+                    return method.invoke(reference, args);
+                } catch (InvocationTargetException e) {
+                    throw e.getCause();
+                }
+            });
     }
 
     @Test
