@@ -900,11 +900,29 @@ public class JMSListenerRegistry {
      * behind it: the one in front gives the errors to the hand-overs that one gave them to.
      */
     private static void takeOverRelays(ChainedExceptionListener front, ChainedExceptionListener removed) {
-        List<HandOverErrors> relays = front.handOvers();
         // a hand-over gives the errors on to those it relays itself
         List<HandOverErrors> taken = removed instanceof HandOverErrors handOver ? List.of(handOver) : removed.handOvers();
-        for (HandOverErrors relayed : taken) {
-            if (relayed != front && !relays.contains(relayed)) {
+        addRelays(front.handOvers(), taken, front, Collections.newSetFromMap(new IdentityHashMap<>()));
+    }
+
+    /**
+     * Adds hand-overs to those an exception listener relays the errors to, in place of a hand-over that leads to no
+     * registry of its own any more, as the registry that adopted its listeners retired, the hand-overs that one relays.
+     *
+     * @param relays The hand-overs the exception listener relays the errors to
+     * @param added The hand-overs to add
+     * @param owner The exception listener, which is not added to its own
+     * @param seen The hand-overs looked at already
+     */
+    private static void addRelays(List<HandOverErrors> relays, Collection<HandOverErrors> added, ChainedExceptionListener owner,
+                                  Set<HandOverErrors> seen) {
+        for (HandOverErrors relayed : added) {
+            if (relayed == owner || !seen.add(relayed)) {
+                continue;
+            }
+            if (relayed.isOnlyRelaying()) {
+                addRelays(relays, relayed.handOvers, owner, seen);
+            } else if (!relays.contains(relayed)) {
                 relays.add(relayed);
             }
         }
@@ -972,6 +990,10 @@ public class JMSListenerRegistry {
          * callback the provider started before to the hand-overs that took its listeners.
          */
         private volatile boolean retired;
+        /**
+         * The hand-overs whose listeners this registry adopted, which lead late errors here.
+         */
+        private final List<HandOverErrors> adoptedThrough = new CopyOnWriteArrayList<>();
 
         private ConnectionErrors(Connection connection, @Nullable ExceptionListener previous) {
             this.connection = connection;
@@ -1047,6 +1069,12 @@ public class JMSListenerRegistry {
 
         private void restore() {
             retired = true;
+            // the hand-overs whose listeners this registry adopted relay the errors to those that took them from here, so
+            // that a late callback reaches the registries that hold them now, and this registry is let go
+            for (HandOverErrors handOver : adoptedThrough) {
+                handOver.release(this);
+            }
+            adoptedThrough.clear();
             try {
                 unlink(connection, this);
             } catch (JMSException | RuntimeException e) {
@@ -1133,7 +1161,39 @@ public class JMSListenerRegistry {
                 this.adopter = adopter;
                 kept = reported;
             }
+            if (adopter != null) {
+                adopter.adoptedThrough.add(this);
+            }
             return kept;
+        }
+
+        /**
+         * Lets go of the registry that adopted the listeners, as it retired, and relays the errors to the hand-overs
+         * that took them from it instead.
+         *
+         * @param retired The exception listener of the registry that retired
+         */
+        private void release(ConnectionErrors retired) {
+            synchronized (this) {
+                if (adopter != retired) {
+                    return;
+                }
+            }
+            // the hand-overs first, so that an error meanwhile reaches the registries either way
+            addRelays(handOvers, retired.handOvers, this, Collections.newSetFromMap(new IdentityHashMap<>()));
+            synchronized (this) {
+                if (adopter == retired) {
+                    adopter = null;
+                }
+            }
+        }
+
+        /**
+         * @return Whether this only relays the errors to other hand-overs, as the registry that adopted its listeners
+         * retired
+         */
+        private synchronized boolean isOnlyRelaying() {
+            return claimed && adopter == null;
         }
 
         @Override
