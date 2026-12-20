@@ -46,6 +46,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -448,9 +449,11 @@ public class JMSListenerRegistry {
      * Waits for the checks of sessions scheduled so far, and those they schedule, to end: for the tests.
      *
      * @param timeout How long to wait at most
-     * @throws Exception if the wait fails or times out
+     * @throws InterruptedException if interrupted while waiting
+     * @throws ExecutionException if waiting for the checks fails
+     * @throws TimeoutException if the checks do not end in time
      */
-    void awaitChecks(Duration timeout) throws Exception {
+    void awaitChecks(Duration timeout) throws InterruptedException, ExecutionException, TimeoutException {
         long deadline = System.nanoTime() + timeout.toNanos();
         do {
             ScheduledExecutorService executor;
@@ -881,24 +884,31 @@ public class JMSListenerRegistry {
         Set<ExceptionListener> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         while (current instanceof ChainedExceptionListener chained && visited.add(chained)) {
             if (chained.previous() == removed) {
-                // a callback of the provider that read the exception listener in front no longer reaches the one taken
-                // out: the one in front gives the errors to the hand-overs it gave them to. Before the one in front
-                // forwards past it, as a callback reads where it forwards to before the hand-overs it gives errors to
-                List<HandOverErrors> relays = chained.handOvers();
-                // a hand-over gives the errors on to those it relays itself
-                List<HandOverErrors> taken = removed instanceof HandOverErrors handOver ? List.of(handOver) : removed.handOvers();
-                for (HandOverErrors relayed : taken) {
-                    if (relayed != chained && !relays.contains(relayed)) {
-                        relays.add(relayed);
-                    }
-                }
-                relays.removeIf(HandOverErrors::isSpent);
+                // before the one in front forwards past it, as a callback reads where it forwards to before the
+                // hand-overs it gives errors to
+                takeOverRelays(chained, removed);
                 chained.previous(removed.previous());
                 return;
             }
             current = chained.previous();
         }
         // otherwise another exception listener replaced it, and may forward to it
+    }
+
+    /**
+     * A callback of the provider that read the exception listener in front no longer reaches the one taken out from
+     * behind it: the one in front gives the errors to the hand-overs that one gave them to.
+     */
+    private static void takeOverRelays(ChainedExceptionListener front, ChainedExceptionListener removed) {
+        List<HandOverErrors> relays = front.handOvers();
+        // a hand-over gives the errors on to those it relays itself
+        List<HandOverErrors> taken = removed instanceof HandOverErrors handOver ? List.of(handOver) : removed.handOvers();
+        for (HandOverErrors relayed : taken) {
+            if (relayed != front && !relays.contains(relayed)) {
+                relays.add(relayed);
+            }
+        }
+        relays.removeIf(HandOverErrors::isSpent);
     }
 
     /**
