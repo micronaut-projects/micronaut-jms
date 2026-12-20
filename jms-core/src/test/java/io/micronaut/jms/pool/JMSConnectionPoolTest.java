@@ -127,8 +127,7 @@ class JMSConnectionPoolTest {
         // given back after the pool closed: discarded, not lent again
         lent.close();
         assertThrows(RuntimeException.class, pool::createConnection, "a closed pool opens no connection");
-        assertEquals(3, connections.size(), "the connection opened after the pool closed is closed at once");
-        assertTrue(connections.get(2).closed);
+        assertEquals(2, connections.size(), "a closed pool asks the provider for no connection");
     }
 
     @Test

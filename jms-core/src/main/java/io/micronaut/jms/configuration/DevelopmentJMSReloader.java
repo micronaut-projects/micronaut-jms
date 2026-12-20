@@ -444,25 +444,27 @@ final class DevelopmentJMSReloader {
             if (methods.isEmpty()) {
                 continue;
             }
-            AbstractJMSListenerMethodProcessor<?> processor = beanContext.findBean(entry.getValue()).orElse(null);
-            if (processor == null) {
-                continue;
-            }
-            for (Map.Entry<BeanDefinition<Object>, List<ExecutableMethod<Object, ?>>> listener : methods.entrySet()) {
-                BeanDefinition<Object> definition = listener.getKey();
-                // a definition whose bean the context cannot resolve, such as one whose conditions fail, stays inactive
-                if (processor.wasGiven(definition) || !beanContext.containsBean(definition.getBeanType())) {
-                    continue;
-                }
-                try {
-                    for (ExecutableMethod<Object, ?> method : listener.getValue()) {
-                        processor.process(definition, method);
-                    }
-                } catch (RuntimeException e) {
-                    LOG.error("Unable to register the JMS listeners of {} after it was registered", definition.getBeanType().getName(), e);
-                }
-            }
+            beanContext.findBean(entry.getValue()).ifPresent(processor -> give(processor, methods));
         }
+    }
+
+    /**
+     * Gives the processor the methods of each listener definition it did not receive, unless the context cannot
+     * resolve its bean, as when its conditions fail: it then stays inactive.
+     */
+    private void give(AbstractJMSListenerMethodProcessor<?> processor, Map<BeanDefinition<Object>, List<ExecutableMethod<Object, ?>>> methods) {
+        methods.forEach((definition, listenerMethods) -> {
+            if (processor.wasGiven(definition) || !beanContext.containsBean(definition.getBeanType())) {
+                return;
+            }
+            try {
+                for (ExecutableMethod<Object, ?> method : listenerMethods) {
+                    processor.process(definition, method);
+                }
+            } catch (RuntimeException e) {
+                LOG.error("Unable to register the JMS listeners of {} after it was registered", definition.getBeanType().getName(), e);
+            }
+        });
     }
 
     /**
