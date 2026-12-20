@@ -21,9 +21,12 @@ import jakarta.jms.TopicSubscriber;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -511,6 +514,57 @@ class ListenerRecoveryTest {
             && broker.sessions.get(2).consumers.size() == 1 && broker.sessions.get(3).consumers.size() == 1);
         nextA.shutdown();
         nextB.shutdown();
+    }
+
+    @Test
+    void aRegistryThatHandedItsListenersOnIsLetGoWhileTheRegistryThatHoldsThemNowGoesOnRecovering() throws Exception {
+        StubBroker broker = new StubBroker();
+        Map<String, Object> registries = new HashMap<>();
+        WeakReference<JMSListenerRegistry> intermediate = handOverTwice(broker, registries);
+        JMSListenerRegistry current = (JMSListenerRegistry) registries.get("current");
+
+        awaitCollected(intermediate);
+
+        broker.sessions.get(0).broken = true;
+        broker.reportError(SESSION_DIED);
+        await(() -> broker.sessions.size() == 2 && broker.sessions.get(1).consumers.size() == 1);
+        current.shutdown();
+    }
+
+    /**
+     * Waits for the referent to be collected, allocating to make the collector run, as it may not on a request alone.
+     */
+    private static void awaitCollected(WeakReference<?> reference) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        while (reference.get() != null && System.nanoTime() < deadline) {
+            List<byte[]> pressure = new ArrayList<>();
+            for (int i = 0; i < 16 && reference.get() != null; i++) {
+                pressure.add(new byte[1 << 20]);
+            }
+            pressure.clear();
+            System.gc();
+            Thread.sleep(20);
+        }
+        assertNull(reference.get(), "the registry the listener was handed over from is collected");
+    }
+
+    /**
+     * Hands a listener from a first registry to a second, and from the second to a third, as two reloads do.
+     *
+     * @return The second registry, weakly
+     */
+    private static WeakReference<JMSListenerRegistry> handOverTwice(StubBroker broker, Map<String, Object> registries) throws JMSException {
+        JMSListenerRegistry first = registry(recovery(true, 5, Duration.ofMillis(1)));
+        first.register(broker.connection, JMSDestinationType.QUEUE, "orders", false, Session.AUTO_ACKNOWLEDGE,
+            message -> { }, null, true, Optional.empty(), null);
+        JMSListenerRegistry second = registry(recovery(true, 5, Duration.ofMillis(1)));
+        second.adopt(first.handOver(listener -> true));
+        first.shutdown();
+        JMSListenerRegistry third = registry(recovery(true, 5, Duration.ofMillis(1)));
+        third.adopt(second.handOver(listener -> true));
+        second.shutdown();
+        registries.put("current", third);
+        return new WeakReference<>(second);
     }
 
     @Test
