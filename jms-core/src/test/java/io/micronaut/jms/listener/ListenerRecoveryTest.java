@@ -487,7 +487,34 @@ class ListenerRecoveryTest {
     }
 
     @Test
-    void aLateErrorAfterAListenerWasHandedBackIsCheckedOnce() throws JMSException {
+    void aLateErrorReachesTheListenersOfARegistryHandedOverBeforeTheOneInFrontOfIt() throws JMSException {
+        StubBroker broker = new StubBroker();
+        JMSListenerRegistry a = registry(recovery(true, 5, Duration.ofMillis(1)));
+        a.register(broker.connection, JMSDestinationType.QUEUE, "orders", false, Session.AUTO_ACKNOWLEDGE,
+            message -> { }, null, true, Optional.empty(), null);
+        JMSListenerRegistry b = registry(recovery(true, 5, Duration.ofMillis(1)));
+        b.register(broker.connection, JMSDestinationType.QUEUE, "invoices", false, Session.AUTO_ACKNOWLEDGE,
+            message -> { }, null, true, Optional.empty(), null);
+        // the exception listener of b, in front of that of a, read by a callback of the provider before either hand-over
+        ExceptionListener readBefore = broker.exceptionListener;
+        JMSListenerRegistry nextA = registry(recovery(true, 5, Duration.ofMillis(1)));
+        nextA.adopt(a.handOver(listener -> true));
+        a.shutdown();
+        JMSListenerRegistry nextB = registry(recovery(true, 5, Duration.ofMillis(1)));
+        nextB.adopt(b.handOver(listener -> true));
+        b.shutdown();
+
+        broker.sessions.forEach(session -> session.broken = true);
+        readBefore.onException(SESSION_DIED);
+
+        await(() -> broker.sessions.size() == 4
+            && broker.sessions.get(2).consumers.size() == 1 && broker.sessions.get(3).consumers.size() == 1);
+        nextA.shutdown();
+        nextB.shutdown();
+    }
+
+    @Test
+    void aLateErrorAfterAListenerWasHandedBackIsCheckedOnce() throws Exception {
         StubBroker broker = new StubBroker();
         JMSListenerRegistry first = registry(recovery(true, 5, Duration.ofMillis(1)));
         JMSListener orders = first.register(broker.connection, JMSDestinationType.QUEUE, "orders", false,
@@ -501,7 +528,7 @@ class ListenerRecoveryTest {
         second.shutdown();
 
         readBefore.onException(new JMSException("a rejected asynchronous send"));
-        sleep(Duration.ofMillis(100));
+        first.awaitChecks(Duration.ofSeconds(5));
 
         assertEquals(List.of("orders", "orders"), broker.sessions.get(0).queues, "its session was checked once");
         assertEquals(List.of("invoices", "invoices"), broker.sessions.get(1).queues);
@@ -509,7 +536,7 @@ class ListenerRecoveryTest {
     }
 
     @Test
-    void anErrorAfterAPartialHandOverIsCheckedOnceByTheRegistryThatAdoptedTheListener() throws JMSException {
+    void anErrorAfterAPartialHandOverIsCheckedOnceByTheRegistryThatAdoptedTheListener() throws Exception {
         StubBroker broker = new StubBroker();
         JMSListenerRegistry previous = registry(recovery(true, 5, Duration.ofMillis(1)));
         JMSListener orders = previous.register(broker.connection, JMSDestinationType.QUEUE, "orders", false,
@@ -523,7 +550,8 @@ class ListenerRecoveryTest {
         // the exception listener of the registry that adopted it, in front of that of the previous one, which still
         // has a listener on the connection
         broker.reportError(new JMSException("a rejected asynchronous send"));
-        sleep(Duration.ofMillis(100));
+        next.awaitChecks(Duration.ofSeconds(5));
+        previous.awaitChecks(Duration.ofSeconds(5));
 
         assertEquals(List.of("orders", "orders"), broker.sessions.get(0).queues, "its session was checked once");
         assertEquals(List.of("invoices", "invoices"), broker.sessions.get(1).queues);
