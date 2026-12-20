@@ -51,6 +51,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -840,16 +841,6 @@ public class JMSListenerRegistry {
     }
 
     /**
-     * An exception listener of this registry, which forwards the errors to the exception listener that was set before.
-     */
-    private sealed interface ChainedExceptionListener extends ExceptionListener permits ConnectionErrors, HandOverErrors {
-
-        @Nullable ExceptionListener previous();
-
-        void previous(@Nullable ExceptionListener previous);
-    }
-
-    /**
      * Takes the exception listener out of those of the connection: where the exception listeners of registries, set in
      * front of it by hand-overs and adoptions, forward to it, the one in front forwards to what it forwarded to.
      *
@@ -875,13 +866,23 @@ public class JMSListenerRegistry {
     }
 
     /**
+     * An exception listener of this registry, which forwards the errors to the exception listener that was set before.
+     */
+    private sealed interface ChainedExceptionListener extends ExceptionListener permits ConnectionErrors, HandOverErrors {
+
+        @Nullable ExceptionListener previous();
+
+        void previous(@Nullable ExceptionListener previous);
+    }
+
+    /**
      * The exception listener of a connection, which forwards the errors to the exception listener that was set before
      * and lets the listeners of the connection check their session.
      */
     private final class ConnectionErrors implements ChainedExceptionListener {
 
         private final Connection connection;
-        private volatile @Nullable ExceptionListener previous;
+        private final AtomicReference<@Nullable ExceptionListener> previous;
         private final Set<JMSListener> consumers = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
         /**
          * The exception listeners hand-overs left for listeners taken from this one, which an error reaching this
@@ -891,23 +892,23 @@ public class JMSListenerRegistry {
 
         private ConnectionErrors(Connection connection, @Nullable ExceptionListener previous) {
             this.connection = connection;
-            this.previous = previous;
+            this.previous = new AtomicReference<>(previous);
         }
 
         @Override
         public @Nullable ExceptionListener previous() {
-            return previous;
+            return previous.get();
         }
 
         @Override
         public void previous(@Nullable ExceptionListener previous) {
-            this.previous = previous;
+            this.previous.set(previous);
         }
 
         @Override
         public void onException(JMSException exception) {
             try {
-                ExceptionListener forwarded = previous;
+                ExceptionListener forwarded = previous.get();
                 if (forwarded != null) {
                     forwarded.onException(exception);
                 }
@@ -945,7 +946,7 @@ public class JMSListenerRegistry {
      */
     private static final class HandOverErrors implements ChainedExceptionListener {
 
-        private volatile @Nullable ExceptionListener previous;
+        private final AtomicReference<@Nullable ExceptionListener> previous;
         private @Nullable JMSException reported;
         private boolean claimed;
         private @Nullable Consumer<JMSException> adopter;
@@ -956,17 +957,17 @@ public class JMSListenerRegistry {
         private final List<List<HandOverErrors>> sources = new CopyOnWriteArrayList<>();
 
         private HandOverErrors(@Nullable ExceptionListener previous) {
-            this.previous = previous;
+            this.previous = new AtomicReference<>(previous);
         }
 
         @Override
         public @Nullable ExceptionListener previous() {
-            return previous;
+            return previous.get();
         }
 
         @Override
         public void previous(@Nullable ExceptionListener previous) {
-            this.previous = previous;
+            this.previous.set(previous);
         }
 
         private static @Nullable HandOverErrors install(Connection connection) {
@@ -1016,7 +1017,7 @@ public class JMSListenerRegistry {
         @Override
         public void onException(JMSException exception) {
             try {
-                ExceptionListener forwarded = previous;
+                ExceptionListener forwarded = previous.get();
                 if (forwarded != null) {
                     forwarded.onException(exception);
                 }
