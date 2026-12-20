@@ -21,8 +21,10 @@ import io.micronaut.context.ConfigurableBeanContext;
 import io.micronaut.context.event.BeanCreatedEventListener;
 import io.micronaut.context.event.BeanInitializedEventListener;
 import io.micronaut.core.annotation.Internal;
+import io.micronaut.core.io.service.SoftServiceLoader;
 import io.micronaut.core.type.Argument;
 import io.micronaut.inject.BeanDefinition;
+import io.micronaut.inject.BeanDefinitionReference;
 import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayDeque;
@@ -76,6 +78,11 @@ final class ApplicationListeners {
                          Collection<BeanDefinition<?>> changed, Collection<String> unreadable) {
         this.beanContext = beanContext;
         List<Listener> found = new ArrayList<>();
+        // every reference of the classpath: the context forgets one once a condition of it fails
+        @SuppressWarnings("rawtypes")
+        List<BeanDefinitionReference> references = new ArrayList<>();
+        SoftServiceLoader.load(BeanDefinitionReference.class, beanContext.getClassLoader())
+            .collectAll(references, BeanDefinitionReference::isPresent);
         for (Class<?> listenerType : LISTENER_TYPES) {
             for (BeanDefinition<?> definition : beanContext.getBeanDefinitions(listenerType)) {
                 Class<?> type = definition.getBeanType();
@@ -84,6 +91,14 @@ final class ApplicationListeners {
                 if (isApplicationClass.test(type)
                     || isApplicationClass.test(definition.getClass())
                     || definition.getDeclaringType().filter(isApplicationClass).isPresent()) {
+                    found.add(listener(definition, listenerType));
+                }
+            }
+            // disabled for now, by a condition on the configuration for instance, which the restart may change: it may
+            // customize the beans of the next context
+            for (BeanDefinitionReference<?> reference : (List<BeanDefinitionReference<?>>) (List<?>) references) {
+                BeanDefinition<?> definition = applicationListener(beanContext, reference, listenerType, isApplicationClass);
+                if (definition != null) {
                     found.add(listener(definition, listenerType));
                 }
             }
@@ -98,6 +113,26 @@ final class ApplicationListeners {
             found.add(new Listener(className, Object.class));
         }
         this.listeners = List.copyOf(found);
+    }
+
+    /**
+     * The definition of a listener of the application, which the context may not run, as a condition of it fails.
+     */
+    private static @Nullable BeanDefinition<?> applicationListener(BeanContext beanContext, BeanDefinitionReference<?> reference,
+                                                              Class<?> listenerType, Predicate<Class<?>> isApplicationClass) {
+        try {
+            if (!reference.isPresent()
+                || !(isApplicationClass.test(reference.getClass()) || isApplicationClass.test(reference.getBeanType()))
+                || !reference.isCandidateBean(Argument.of(listenerType))) {
+                return null;
+            }
+            // an enabled one too, which is counted twice: a definition of the same type may be the enabled one
+            return reference.load(beanContext);
+        } catch (RuntimeException | LinkageError e) {
+            // a reference that cannot be read now cannot be enabled by the restart either: the classes it needs are
+            // missing, unless the restart adds them, and a changed class is read as the restart starts
+            return null;
+        }
     }
 
     private static Listener listener(BeanDefinition<?> definition, Class<?> listenerType) {

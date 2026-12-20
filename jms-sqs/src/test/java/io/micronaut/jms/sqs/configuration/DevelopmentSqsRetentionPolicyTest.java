@@ -101,6 +101,40 @@ class DevelopmentSqsRetentionPolicyTest {
     }
 
     @Test
+    void aClientMadeWithAPlaceholderThatFallsBackToAPropertyOutsideThePrefixesThatReleaseItIsRefused() {
+        // aws.region is absent, so the region is read from the fallback, whose change alone would release nothing
+        try (ApplicationContext context = developmentContext(Map.of(FallbackPropertySqsClientFactory.ENABLED, true,
+            FallbackPropertySqsClientFactory.REGION, "eu-west-1"))) {
+            DevelopmentSqsRetentionPolicy policy = context.getBean(DevelopmentSqsRetentionPolicy.class);
+            assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SqsClient.class))));
+            assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SQSConnectionFactory.class))));
+        }
+    }
+
+    @Test
+    void everySegmentOfAPlaceholderButTheDefaultValueIsAProperty() {
+        assertEquals(List.of("aws.region"), DevelopmentSqsRetentionPolicy.placeholderProperties("aws.region"));
+        assertEquals(List.of("aws.region"), DevelopmentSqsRetentionPolicy.placeholderProperties("aws.region:us-east-1"));
+        assertEquals(List.of("aws.region", "custom.region"),
+            DevelopmentSqsRetentionPolicy.placeholderProperties("aws.region:custom.region:us-east-1"));
+        assertEquals(List.of("aws.endpoint"), DevelopmentSqsRetentionPolicy.placeholderProperties("aws.endpoint:`http://localhost:4566`"));
+        // as Micronaut resolves it, what precedes a quoted default is one expression
+        assertEquals(List.of("aws.endpoint:custom.endpoint"),
+            DevelopmentSqsRetentionPolicy.placeholderProperties("aws.endpoint:custom.endpoint:`http://localhost:4566`"));
+    }
+
+    @Test
+    void aListenerOfTheBuilderThatIsDisabledForNowMayBeEnabledByTheRestartAndRefusesTheBuilder() {
+        // the listener requires test.sqs.builder-listener, which a restart that changes only the configuration may set
+        try (ApplicationContext context = developmentContext(Map.of("aws.region", "us-east-1"))) {
+            assertFalse(context.containsBean(ApplicationBuilderListener.class));
+            DevelopmentSqsRetentionPolicy policy = new DevelopmentSqsRetentionPolicy(context, type -> type == ApplicationBuilderListener.class);
+            assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SqsClientBuilder.class))));
+            assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SqsClient.class))));
+        }
+    }
+
+    @Test
     void aListenerOfTheBuilderThatTheRestartAddsRefusesTheBuilderAndTheClientMadeFromIt() {
         try (ApplicationContext context = developmentContext(Map.of("aws.region", "us-east-1"))) {
             DevelopmentSqsRetentionPolicy policy = new DevelopmentSqsRetentionPolicy(context, type -> false);

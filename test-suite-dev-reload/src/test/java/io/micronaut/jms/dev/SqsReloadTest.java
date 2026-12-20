@@ -14,6 +14,7 @@ import io.micronaut.jms.pool.JMSConnectionPool;
 import jakarta.jms.Connection;
 import jakarta.jms.MessageProducer;
 import jakarta.jms.Session;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledIf;
 import org.junit.jupiter.api.condition.EnabledIf;
@@ -23,6 +24,7 @@ import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.SqsClientBuilder;
 import software.amazon.awssdk.services.sqs.model.CreateQueueRequest;
 
+import java.net.InetAddress;
 import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -157,9 +159,8 @@ class SqsReloadTest {
         String queue = "dev-reload-endpoint";
         LocalStackContainer localStack = LocalStackSqs.container();
         URI endpoint = localStack.getEndpoint();
-        // the same LocalStack, named otherwise
-        URI otherEndpoint = URI.create(endpoint.toString().replace(endpoint.getHost(),
-            "localhost".equals(endpoint.getHost()) ? "127.0.0.1" : "localhost"));
+        // the same LocalStack, named otherwise, through the Docker host the tests reach it on
+        URI otherEndpoint = otherNameOf(endpoint);
         try (SqsClient client = LocalStackSqs.client();
              Connection connection = producerConnection(client, queue);
              Session session = connection.createSession(false, Session.AUTO_ACKNOWLEDGE);
@@ -352,6 +353,23 @@ class SqsReloadTest {
         Connection connection = new SQSConnectionFactory(new ProviderConfiguration(), client).createConnection();
         connection.start();
         return connection;
+    }
+
+    /**
+     * The endpoint with its host named otherwise: by its address when it is named, or by its name when it is an
+     * address, so that both reach the same Docker host, local or remote.
+     */
+    private static URI otherNameOf(URI endpoint) throws Exception {
+        String host = endpoint.getHost();
+        InetAddress address = InetAddress.getByName(host);
+        for (String other : List.of(address.getHostAddress(), address.getCanonicalHostName())) {
+            if (!other.equalsIgnoreCase(host)) {
+                String named = other.contains(":") ? "[" + other + "]" : other;
+                return new URI(endpoint.getScheme(), null, named, endpoint.getPort(), endpoint.getPath(), null, null);
+            }
+        }
+        Assumptions.abort("The Docker host " + host + " has no other name to change the endpoint to");
+        return endpoint;
     }
 
     private static void send(Session session, MessageProducer producer, String value) throws Exception {

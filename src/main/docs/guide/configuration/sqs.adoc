@@ -29,8 +29,8 @@ In development mode, a restart of the application keeps the SQS connection facto
 A change to a property under `micronaut.jms` or `aws`, or under the prefix of a `@ConfigurationProperties` bean the client is made from, releases them, and the new application context creates them from the changed configuration. They're created again on every restart when:
 
 * the client holds a class of the application, such as an execution interceptor, a metric publisher or a credentials provider
-* a `BeanCreatedEventListener` or `BeanInitializedEventListener` of the application applies to the `SqsClientBuilder` the client is built from, or to the client, including a listener that the restart adds
-* a bean the client is made from reads a property through `@Value` or `@Property` outside `micronaut.jms` and `aws`, since a change to it wouldn't release them; read it through a `@ConfigurationProperties` bean instead
+* a `BeanCreatedEventListener` or `BeanInitializedEventListener` of the application applies to the `SqsClientBuilder` the client is built from, or to the client, including a listener that the restart adds and one that a condition such as `@Requires` disables for now, which a change to the configuration could enable
+* a bean the client is made from reads a property through `@Value` or `@Property` outside `micronaut.jms` and `aws`, a fallback such as `custom.region` in `${aws.region:custom.region:us-east-1}` included, since a change to it wouldn't release them; read it through a `@ConfigurationProperties` bean instead
 * the client is the one Micronaut AWS builds without development support of its own, whose credentials and region providers read the environment of the stopped application
 
 The connection factory made from an `SqsClientBuilder`, which builds a client for each connection, is always created again.

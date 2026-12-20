@@ -117,7 +117,8 @@ final class DevelopmentSqsRetentionPolicy implements BeanRetentionPolicy, Applic
     /**
      * A placeholder of a {@code @Value}: the property it names comes before a default.
      */
-    private static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{([^}:]+)");
+    private static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{([^}]+)}");
+    private static final Pattern ESCAPED_DEFAULT = Pattern.compile("(.+)?:`([^`]+?)`");
 
     private final BeanContext beanContext;
     private final Predicate<Class<?>> isApplicationClass;
@@ -283,12 +284,43 @@ final class DevelopmentSqsRetentionPolicy implements BeanRetentionPolicy, Applic
         }
         Matcher placeholder = PLACEHOLDER.matcher(value);
         while (placeholder.find()) {
-            String name = placeholder.group(1).trim();
-            if (!isReleasing(name) && !isUnder(name, ownPrefix)) {
-                return "the property [" + name + "]";
+            for (String name : placeholderProperties(placeholder.group(1))) {
+                if (!isReleasing(name) && !isUnder(name, ownPrefix)) {
+                    return "the property [" + name + "]";
+                }
             }
         }
         return null;
+    }
+
+    /**
+     * The properties a placeholder reads, as Micronaut resolves it: in {@code ${a:b:c}} it looks {@code a} up, then
+     * {@code b}, and only the last segment is a default value; with a default quoted in backticks, what precedes it is
+     * one expression.
+     */
+    static List<String> placeholderProperties(String placeholder) {
+        List<String> properties = new ArrayList<>();
+        String rest = placeholder;
+        while (rest != null) {
+            Matcher escaped = ESCAPED_DEFAULT.matcher(rest);
+            String expression;
+            String defaultValue = null;
+            boolean literal = false;
+            if (escaped.find()) {
+                expression = escaped.group(1);
+                literal = true;
+            } else {
+                int colon = rest.indexOf(':');
+                expression = colon < 0 ? rest : rest.substring(0, colon);
+                defaultValue = colon < 0 ? null : rest.substring(colon + 1);
+            }
+            if (expression != null && !expression.isBlank()) {
+                properties.add(expression.trim());
+            }
+            rest = !literal && defaultValue != null
+                && (defaultValue.indexOf(':') > -1 || ESCAPED_DEFAULT.matcher(defaultValue).find()) ? defaultValue : null;
+        }
+        return properties;
     }
 
     private static boolean isReleasing(String property) {
