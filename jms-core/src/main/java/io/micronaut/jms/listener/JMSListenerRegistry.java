@@ -732,8 +732,16 @@ public class JMSListenerRegistry {
                 handedOver.entries.forEach(this::take);
                 Map<HandOverErrors, JMSException> reported = new IdentityHashMap<>();
                 for (HandedOver.Entry entry : handedOver.entries) {
-                    JMSException error = entry.handOverErrors == null ? null
-                        : reported.computeIfAbsent(entry.handOverErrors, errors -> claim(errors, entry.listenedTo));
+                    JMSException error = null;
+                    if (entry.handOverErrors != null) {
+                        // once for each hand-over, also where it kept no error
+                        if (reported.containsKey(entry.handOverErrors)) {
+                            error = reported.get(entry.handOverErrors);
+                        } else {
+                            error = claim(entry.handOverErrors, entry.listenedTo);
+                            reported.put(entry.handOverErrors, error);
+                        }
+                    }
                     checkAdopted(entry, error);
                 }
                 return;
