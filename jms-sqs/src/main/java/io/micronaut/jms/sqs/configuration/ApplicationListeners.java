@@ -25,7 +25,12 @@ import io.micronaut.core.type.Argument;
 import io.micronaut.inject.BeanDefinition;
 import org.jspecify.annotations.Nullable;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -57,6 +62,18 @@ final class ApplicationListeners {
      * @param isApplicationClass Whether a class is of the application, which the restart replaces
      */
     ApplicationListeners(BeanContext beanContext, Predicate<Class<?>> isApplicationClass) {
+        this(beanContext, isApplicationClass, List.of(), List.of());
+    }
+
+    /**
+     * @param beanContext The context
+     * @param isApplicationClass Whether a class is of the application, which the restart replaces
+     * @param changed The definitions that the restart adds or changes, read from the new generation: those of listeners
+     * apply to the next context, which adopts what is retained
+     * @param unreadable The changed classes that could not be read, any of which may be a listener of any bean
+     */
+    ApplicationListeners(BeanContext beanContext, Predicate<Class<?>> isApplicationClass,
+                         Collection<BeanDefinition<?>> changed, Collection<String> unreadable) {
         this.beanContext = beanContext;
         List<Listener> found = new ArrayList<>();
         for (Class<?> listenerType : LISTENER_TYPES) {
@@ -67,12 +84,25 @@ final class ApplicationListeners {
                 if (isApplicationClass.test(type)
                     || isApplicationClass.test(definition.getClass())
                     || definition.getDeclaringType().filter(isApplicationClass).isPresent()) {
-                    List<Argument<?>> arguments = definition.getTypeArguments(listenerType);
-                    found.add(new Listener(type, arguments.isEmpty() ? Object.class : arguments.get(0).getType()));
+                    found.add(listener(definition, listenerType));
+                }
+            }
+            // of the new generation, so of the application
+            for (BeanDefinition<?> definition : changed) {
+                if (definition.isCandidateBean(Argument.of(listenerType))) {
+                    found.add(listener(definition, listenerType));
                 }
             }
         }
+        for (String className : unreadable) {
+            found.add(new Listener(className, Object.class));
+        }
         this.listeners = List.copyOf(found);
+    }
+
+    private static Listener listener(BeanDefinition<?> definition, Class<?> listenerType) {
+        List<Argument<?>> arguments = definition.getTypeArguments(listenerType);
+        return new Listener(definition.getBeanType().getName(), arguments.isEmpty() ? Object.class : arguments.get(0).getType());
     }
 
     /**
@@ -89,12 +119,40 @@ final class ApplicationListeners {
         }
         for (Class<?> type : madeFrom(definition)) {
             for (Listener listener : listeners) {
-                if (listener.listened().isAssignableFrom(type)) {
-                    return "the listener " + listener.type().getName() + " of the application customizes the " + type.getName() + " it is made from";
+                if (listens(listener.listened(), type)) {
+                    return "the listener " + listener.type() + " of the application customizes the " + type.getName() + " it is made from";
                 }
             }
         }
         return null;
+    }
+
+    /**
+     * Whether a listener of a type applies to beans of another. A listener that the restart adds is read from the new
+     * generation, so a class of the application it listens to is not the class of the same name that the context being
+     * stopped made its beans of: the type and its supertypes are compared by name too.
+     */
+    private static boolean listens(Class<?> listened, Class<?> type) {
+        if (listened.isAssignableFrom(type)) {
+            return true;
+        }
+        Deque<Class<?>> pending = new ArrayDeque<>();
+        pending.add(type);
+        Set<Class<?>> visited = new HashSet<>();
+        while (!pending.isEmpty()) {
+            Class<?> current = pending.poll();
+            if (!visited.add(current)) {
+                continue;
+            }
+            if (current.getName().equals(listened.getName())) {
+                return true;
+            }
+            if (current.getSuperclass() != null) {
+                pending.add(current.getSuperclass());
+            }
+            pending.addAll(Arrays.asList(current.getInterfaces()));
+        }
+        return false;
     }
 
     private Set<Class<?>> madeFrom(BeanDefinition<?> definition) {
@@ -116,9 +174,9 @@ final class ApplicationListeners {
     /**
      * A listener of the application, and the type of the beans it listens to.
      *
-     * @param type The class of the listener
+     * @param type The name of the class of the listener
      * @param listened The type it listens to
      */
-    private record Listener(Class<?> type, Class<?> listened) {
+    private record Listener(String type, Class<?> listened) {
     }
 }

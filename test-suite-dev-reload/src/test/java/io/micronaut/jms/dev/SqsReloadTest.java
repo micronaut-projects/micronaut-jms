@@ -23,6 +23,7 @@ import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.SqsClientBuilder;
 import software.amazon.awssdk.services.sqs.model.CreateQueueRequest;
 
+import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -71,6 +72,23 @@ class SqsReloadTest {
 
             public List<String> received() {
                 return received;
+            }
+        }
+        """;
+
+    private static final String BUILDER_LISTENER = """
+        package example;
+
+        import io.micronaut.context.event.BeanCreatedEvent;
+        import io.micronaut.context.event.BeanCreatedEventListener;
+        import jakarta.inject.Singleton;
+        import software.amazon.awssdk.services.sqs.SqsClientBuilder;
+
+        @Singleton
+        public class BuilderListener implements BeanCreatedEventListener<SqsClientBuilder> {
+            @Override
+            public SqsClientBuilder onCreated(BeanCreatedEvent<SqsClientBuilder> event) {
+                return event.getBean().overrideConfiguration(configuration -> configuration.putHeader("x-application", "listener"));
             }
         }
         """;
@@ -129,6 +147,90 @@ class SqsReloadTest {
             }
             System.out.println("The second generation received three messages " + Duration.ofNanos(System.nanoTime() - reloadStart).toMillis() + " ms after the reload started");
             assertFalse(received(harness.context()).stream().anyMatch(value -> value.startsWith("first")));
+
+            ReloadTck.assertRetiredGenerationsCollected(harness);
+        }
+    }
+
+    @Test
+    void aRestartThatChangesTheEndpointOfTheClientMakesTheClientAndItsConnectionFactoryAndPoolAgain() throws Exception {
+        String queue = "dev-reload-endpoint";
+        LocalStackContainer localStack = LocalStackSqs.container();
+        URI endpoint = localStack.getEndpoint();
+        // the same LocalStack, named otherwise
+        URI otherEndpoint = URI.create(endpoint.toString().replace(endpoint.getHost(),
+            "localhost".equals(endpoint.getHost()) ? "127.0.0.1" : "localhost"));
+        try (SqsClient client = LocalStackSqs.client();
+             Connection connection = producerConnection(client, queue);
+             Session session = connection.createSession(false, Session.AUTO_ACKNOWLEDGE);
+             MessageProducer producer = session.createProducer(session.createQueue(queue));
+             ReloadHarness harness = ReloadHarness.inDirectory(project)) {
+            runtimeClientProperties(localStack, endpoint).forEach(harness::property);
+            harness.source("example.Listener", LISTENER.formatted(queue, "first"));
+            harness.start();
+            send(session, producer, "one");
+            awaitTrue("the first generation receives", () -> received(harness.context()).contains("first one"));
+            SqsClient sqs = harness.context().getBean(SqsClient.class);
+            SQSConnectionFactory factory = harness.context().getBean(SQSConnectionFactory.class);
+            JMSConnectionPool pool = harness.context().getBean(JMSConnectionPool.class);
+
+            StringBuilder changed = new StringBuilder();
+            runtimeClientProperties(localStack, otherEndpoint).forEach((key, value) -> changed.append(key).append('=').append(value).append('\n'));
+            harness.resource("application.properties", changed.toString());
+            harness.source("example.Listener", LISTENER.formatted(queue, "second"));
+            harness.reload();
+            assertEquals(2, harness.generation());
+
+            SqsClient current = harness.context().getBean(SqsClient.class);
+            assertNotSame(sqs, current, "a client built with the old endpoint keeps sending to it");
+            assertEquals(otherEndpoint, current.serviceClientConfiguration().endpointOverride().orElseThrow());
+            assertNotSame(factory, harness.context().getBean(SQSConnectionFactory.class));
+            assertNotSame(pool, harness.context().getBean(JMSConnectionPool.class));
+            sqs = null;
+            current = null;
+            factory = null;
+            pool = null;
+
+            send(session, producer, "two");
+            awaitTrue("the second generation receives", () -> received(harness.context()).contains("second two"));
+
+            ReloadTck.assertRetiredGenerationsCollected(harness);
+        }
+    }
+
+    @Test
+    void aRestartThatAddsAListenerOfTheBuilderMakesTheClientAgainWithIt() throws Exception {
+        String queue = "dev-reload-builder-listener";
+        LocalStackContainer localStack = LocalStackSqs.container();
+        try (SqsClient client = LocalStackSqs.client();
+             Connection connection = producerConnection(client, queue);
+             Session session = connection.createSession(false, Session.AUTO_ACKNOWLEDGE);
+             MessageProducer producer = session.createProducer(session.createQueue(queue));
+             ReloadHarness harness = ReloadHarness.inDirectory(project)) {
+            runtimeClientProperties(localStack, localStack.getEndpoint()).forEach(harness::property);
+            harness.source("example.Listener", LISTENER.formatted(queue, "first"));
+            harness.start();
+            send(session, producer, "one");
+            awaitTrue("the first generation receives", () -> received(harness.context()).contains("first one"));
+            SqsClient sqs = harness.context().getBean(SqsClient.class);
+            SQSConnectionFactory factory = harness.context().getBean(SQSConnectionFactory.class);
+
+            harness.source("example.BuilderListener", BUILDER_LISTENER);
+            harness.source("example.Listener", LISTENER.formatted(queue, "second"));
+            harness.reload();
+            assertEquals(2, harness.generation());
+
+            SqsClient current = harness.context().getBean(SqsClient.class);
+            assertNotSame(sqs, current, "the client built before the listener existed does not have what it gives");
+            assertEquals(List.of("listener"),
+                current.serviceClientConfiguration().overrideConfiguration().headers().get("x-application"));
+            assertNotSame(factory, harness.context().getBean(SQSConnectionFactory.class));
+            sqs = null;
+            current = null;
+            factory = null;
+
+            send(session, producer, "two");
+            awaitTrue("the second generation receives", () -> received(harness.context()).contains("second two"));
 
             ReloadTck.assertRetiredGenerationsCollected(harness);
         }
@@ -218,6 +320,20 @@ class SqsReloadTest {
         } catch (NoSuchMethodException e) {
             return false;
         }
+    }
+
+    /**
+     * The configuration of an application whose SQS client {@link RuntimeSqsClientFactory} builds, which the harness
+     * writes to {@code application.properties}, where a restart sees it change.
+     */
+    private static Map<String, String> runtimeClientProperties(LocalStackContainer localStack, URI endpoint) {
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put("micronaut.jms.sqs.enabled", "true");
+        properties.put(RuntimeSqsClientFactory.ENDPOINT, endpoint.toString());
+        properties.put("dev-reload.sqs.region", localStack.getRegion());
+        properties.put("dev-reload.sqs.access-key", localStack.getAccessKey());
+        properties.put("dev-reload.sqs.secret-key", localStack.getSecretKey());
+        return properties;
     }
 
     private static Map<String, String> awsProperties() {

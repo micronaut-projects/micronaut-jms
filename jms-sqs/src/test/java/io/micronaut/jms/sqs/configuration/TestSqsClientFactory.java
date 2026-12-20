@@ -4,7 +4,6 @@ import io.micronaut.context.annotation.Bean;
 import io.micronaut.context.annotation.Factory;
 import io.micronaut.context.annotation.Replaces;
 import io.micronaut.context.annotation.Requires;
-import io.micronaut.context.annotation.Value;
 import jakarta.inject.Singleton;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -21,7 +20,8 @@ import java.net.URLClassLoader;
 /**
  * An SQS client of the runtime classpath that does not read the environment, as an application could configure one
  * outside micronaut-aws, and one that holds an execution interceptor of another classloader, as a
- * {@code BeanCreatedEventListener} of the application could give it.
+ * {@code BeanCreatedEventListener} of the application could give it. It reads what it makes through a configuration bean, whose
+ * prefix the context observes, as a client the SQS connection factory may be retained with must.
  */
 @Factory
 @Requires(property = "test.sqs.client")
@@ -30,7 +30,8 @@ class TestSqsClientFactory {
     @Singleton
     @Replaces(SqsClient.class)
     @Bean(preDestroy = "close")
-    SqsClient sqsClient(@Value("${test.sqs.client}") String kind) {
+    SqsClient sqsClient(TestSqsSettings settings) {
+        String kind = settings.getClient();
         return SqsClient.builder()
             .region(Region.US_EAST_1)
             .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")))

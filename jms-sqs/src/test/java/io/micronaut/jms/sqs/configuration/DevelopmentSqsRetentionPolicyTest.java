@@ -4,6 +4,9 @@ import com.amazon.sqs.javamessaging.SQSConnectionFactory;
 import io.micronaut.context.ApplicationContext;
 import io.micronaut.context.BeanRegistration;
 import io.micronaut.context.reload.BeanRetentionPolicy.Decision;
+import io.micronaut.context.reload.ClassChange;
+import io.micronaut.context.reload.ClassChangeEvent;
+import io.micronaut.context.reload.ReloadStrategy;
 import io.micronaut.inject.BeanDefinition;
 import io.micronaut.jms.pool.JMSConnectionPool;
 import jakarta.jms.ConnectionFactory;
@@ -12,8 +15,11 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.SqsClientBuilder;
 
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -74,6 +80,69 @@ class DevelopmentSqsRetentionPolicyTest {
     }
 
     @Test
+    void aClientMadeWithAPropertyReadOutsideThePrefixesThatReleaseItIsRefusedWithItsConnectionFactoryAndPool() {
+        try (ApplicationContext context = developmentContext(Map.of(RawPropertySqsClientFactory.ENDPOINT, "http://localhost:4566"))) {
+            DevelopmentSqsRetentionPolicy policy = context.getBean(DevelopmentSqsRetentionPolicy.class);
+            // a change of the endpoint would not release them, and they would keep sending to the old one
+            assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SqsClient.class))));
+            assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SQSConnectionFactory.class))));
+            assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(JMSConnectionPool.class))));
+        }
+    }
+
+    @Test
+    void aClientMadeFromAConfigurationBeanThatReadsAPropertyOutsideItsPrefixIsRefused() {
+        try (ApplicationContext context = developmentContext(Map.of(RawPropertySettingsSqsClientFactory.Settings.PREFIX + ".region", "us-east-1", "test.unrelated.endpoint", "http://localhost:4566"))) {
+            DevelopmentSqsRetentionPolicy policy = context.getBean(DevelopmentSqsRetentionPolicy.class);
+            // the context observes test.raw-settings, which the region is bound from, but not the endpoint
+            assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SqsClient.class))));
+            assertEquals(Decision.REFUSE, policy.decide(registration(context, context.getBean(SQSConnectionFactory.class))));
+        }
+    }
+
+    @Test
+    void aListenerOfTheBuilderThatTheRestartAddsRefusesTheBuilderAndTheClientMadeFromIt() {
+        try (ApplicationContext context = developmentContext(Map.of("aws.region", "us-east-1"))) {
+            DevelopmentSqsRetentionPolicy policy = new DevelopmentSqsRetentionPolicy(context, type -> false);
+            BeanRegistration<?> builder = registration(context, context.getBean(SqsClientBuilder.class));
+            BeanRegistration<?> client = registration(context, context.getBean(SqsClient.class));
+            // an in-place change is not a restart: nothing is retained
+            policy.onApplicationEvent(restart(ReloadStrategy.RELOAD, "io.micronaut.jms.sqs.configuration.$ApplicationBuilderListener$Definition"));
+            assertEquals(Decision.ABSTAIN, policy.decide(builder));
+
+            // the definition of the listener, which the context being stopped does not have, comes with the restart
+            policy.onApplicationEvent(restart(ReloadStrategy.RESTART, "io.micronaut.jms.sqs.configuration.$ApplicationBuilderListener$Definition",
+                "io.micronaut.jms.sqs.configuration.ApplicationBuilderListener"));
+
+            assertEquals(Decision.REFUSE, policy.decide(builder));
+            assertEquals(Decision.REFUSE, policy.decide(client));
+        }
+    }
+
+    @Test
+    void aChangedClassThatCannotBeReadMayBeAListenerAndRefusesTheBuilder() {
+        try (ApplicationContext context = developmentContext(Map.of("aws.region", "us-east-1"))) {
+            DevelopmentSqsRetentionPolicy policy = new DevelopmentSqsRetentionPolicy(context, type -> false);
+            BeanRegistration<?> builder = registration(context, context.getBean(SqsClientBuilder.class));
+
+            policy.onApplicationEvent(restart(ReloadStrategy.RESTART, "example.Missing"));
+
+            assertEquals(Decision.REFUSE, policy.decide(builder));
+        }
+    }
+
+    @Test
+    void aRestartThatAddsNoListenerLeavesTheBuilderToTheContext() {
+        try (ApplicationContext context = developmentContext(Map.of("aws.region", "us-east-1"))) {
+            DevelopmentSqsRetentionPolicy policy = new DevelopmentSqsRetentionPolicy(context, type -> false);
+
+            policy.onApplicationEvent(restart(ReloadStrategy.RESTART, "io.micronaut.jms.sqs.configuration.$TestSqsSettings$Definition"));
+
+            assertEquals(Decision.ABSTAIN, policy.decide(registration(context, context.getBean(SqsClientBuilder.class))));
+        }
+    }
+
+    @Test
     void theConnectionFactoryMadeFromABuilderIsRefusedSinceItBuildsItsClientsFromIt() {
         try (ApplicationContext context = developmentContext(Map.of("aws.region", "us-east-1"))) {
             DevelopmentSqsRetentionPolicy policy = context.getBean(DevelopmentSqsRetentionPolicy.class);
@@ -112,6 +181,11 @@ class DevelopmentSqsRetentionPolicyTest {
             .properties(all)
             .beanDependencyTrackingEnabled(true)
             .start();
+    }
+
+    private static ClassChangeEvent restart(ReloadStrategy strategy, String... classNames) {
+        List<ClassChange> changes = Arrays.stream(classNames).map(name -> new ClassChange(name, ClassChange.Kind.ADDED)).toList();
+        return new ClassChangeEvent(DevelopmentSqsRetentionPolicyTest.class, Set.of(), DevelopmentSqsRetentionPolicyTest.class.getClassLoader(), changes, strategy);
     }
 
     private static BeanRegistration<?> registration(ApplicationContext context, Object bean) {

@@ -21,30 +21,46 @@ import io.micronaut.context.BeanLocator;
 import io.micronaut.context.BeanRegistration;
 import io.micronaut.context.ConfigurableBeanContext;
 import io.micronaut.context.annotation.ConfigurationReader;
+import io.micronaut.context.annotation.Property;
 import io.micronaut.context.annotation.Requires;
+import io.micronaut.context.annotation.Value;
 import io.micronaut.context.env.DevelopmentActive;
+import io.micronaut.context.event.ApplicationEventListener;
 import io.micronaut.context.reload.BeanRetentionPolicy;
+import io.micronaut.context.reload.ClassChange;
+import io.micronaut.context.reload.ClassChangeEvent;
+import io.micronaut.context.reload.ReloadStrategy;
+import io.micronaut.core.annotation.AnnotationMetadata;
 import io.micronaut.core.annotation.Internal;
+import io.micronaut.core.type.Argument;
 import io.micronaut.core.util.StringUtils;
 import io.micronaut.core.value.PropertyResolver;
 import io.micronaut.inject.BeanDefinition;
+import io.micronaut.inject.BeanDefinitionReference;
+import io.micronaut.inject.FieldInjectionPoint;
+import io.micronaut.inject.MethodInjectionPoint;
+import io.micronaut.jms.configuration.properties.JMSConfigurationProperties;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import jakarta.jms.ConnectionFactory;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.SqsClientBuilder;
 
+import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static io.micronaut.jms.sqs.configuration.properties.SqsConfigurationProperties.PREFIX;
 
@@ -65,7 +81,13 @@ import static io.micronaut.jms.sqs.configuration.properties.SqsConfigurationProp
  *     {@code BeanInitializedEventListener} of the application applies to, such as the builder, whatever the listener
  *     gave it: a builder does not tell what providers it was given, and the client tells only some of what it holds.
  *     This is decided from the definitions of the context and its dependency graph, so it holds whether or not
- *     micronaut-aws has development support of its own;</li>
+ *     micronaut-aws has development support of its own. A listener that the restart adds or changes counts too: the
+ *     context being stopped is told of the changed classes before it decides what it retains, and the definitions
+ *     among them are read from the new generation;</li>
+ *     <li>the connection factory and the pool, and the client and the builder, when a bean they hold reads a property
+ *     through {@code @Value} or {@code @Property} outside {@value JMSConfigurationProperties#PREFIX} and
+ *     {@value SqsConfiguration#AWS_PREFIX}, whose change would not release them: an endpoint the client was built
+ *     with for instance. A configuration bean they hold is observed by the context, whatever its prefix;</li>
  *     <li>the connection factory and the pool when a bean they hold, such as the credentials and region providers of
  *     micronaut-aws, received the environment or the context, which stop with the context. The context refuses them
  *     too, but warns on every restart; this is how they are made by default, so it is refused here and said at
@@ -82,13 +104,32 @@ import static io.micronaut.jms.sqs.configuration.properties.SqsConfigurationProp
 @Singleton
 @DevelopmentActive
 @Requires(property = PREFIX + ".enabled", value = StringUtils.TRUE)
-final class DevelopmentSqsRetentionPolicy implements BeanRetentionPolicy {
+final class DevelopmentSqsRetentionPolicy implements BeanRetentionPolicy, ApplicationEventListener<ClassChangeEvent> {
 
     private static final Logger LOG = LoggerFactory.getLogger(DevelopmentSqsRetentionPolicy.class);
+
+    /**
+     * The prefixes whose change releases the beans this module retains, so that a property read under them needs no
+     * more.
+     */
+    private static final List<String> RELEASING_PREFIXES = List.of(JMSConfigurationProperties.PREFIX, SqsConfiguration.AWS_PREFIX);
+
+    /**
+     * A placeholder of a {@code @Value}: the property it names comes before a default.
+     */
+    private static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{([^}:]+)");
 
     private final BeanContext beanContext;
     private final Predicate<Class<?>> isApplicationClass;
     private ApplicationListeners listeners;
+    /**
+     * The definitions that the restart under way adds or changes, read from the new generation.
+     */
+    private List<BeanDefinition<?>> changedDefinitions = List.of();
+    /**
+     * The changed classes that could not be read, which may be listeners.
+     */
+    private List<String> unreadable = List.of();
 
     /**
      * @param beanContext The context, whose dependency graph tells what a retained bean holds
@@ -126,6 +167,13 @@ final class DevelopmentSqsRetentionPolicy implements BeanRetentionPolicy {
                 return Decision.REFUSE;
             }
         }
+        if (bean instanceof SqsClient || bean instanceof SqsClientBuilder || isRetainedHere(registration.getBeanDefinition())) {
+            String property = propertyNotReleasing(registration);
+            if (property != null) {
+                LOG.debug("The SQS bean [{}] is not retained across the restart: {}, outside the prefixes whose change releases it", bean, property);
+                return Decision.REFUSE;
+            }
+        }
         if (isMadeFromBuilder(registration.getBeanDefinition())) {
             // it builds a client from the builder for each connection, which no policy sees
             LOG.debug("The SQS connection factory [{}] is not retained across the restart: it builds its clients from a builder, whose providers cannot be read back", bean);
@@ -142,14 +190,134 @@ final class DevelopmentSqsRetentionPolicy implements BeanRetentionPolicy {
         return Decision.ABSTAIN;
     }
 
+    /**
+     * Reads, from the new generation, the definitions that a restart adds or changes, before the context being stopped
+     * decides what it retains: a listener of the application among them applies to the next context, which adopts what
+     * is retained.
+     *
+     * @param event The change
+     */
+    @Override
+    public void onApplicationEvent(ClassChangeEvent event) {
+        if (event.strategy() != ReloadStrategy.RESTART) {
+            return;
+        }
+        List<BeanDefinition<?>> definitions = new ArrayList<>();
+        List<String> failed = new ArrayList<>();
+        for (ClassChange change : event.changes()) {
+            if (change.kind() == ClassChange.Kind.REMOVED) {
+                continue;
+            }
+            try {
+                Class<?> type = Class.forName(change.className(), false, event.newLoader());
+                if (BeanDefinitionReference.class.isAssignableFrom(type) && !type.isInterface() && !Modifier.isAbstract(type.getModifiers())) {
+                    BeanDefinitionReference<?> reference = (BeanDefinitionReference<?>) type.getDeclaredConstructor().newInstance();
+                    definitions.add(reference.load());
+                }
+            } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
+                LOG.debug("Unable to read the changed class [{}]: {}", change.className(), e.getMessage(), e);
+                failed.add(change.className());
+            }
+        }
+        synchronized (this) {
+            changedDefinitions = List.copyOf(definitions);
+            unreadable = List.copyOf(failed);
+            listeners = null;
+        }
+    }
+
     private synchronized ApplicationListeners listeners() {
         ApplicationListeners found = listeners;
         if (found == null) {
-            // read as the context stops, which is when the policy is asked, so that a listener added meanwhile counts
-            found = new ApplicationListeners(beanContext, isApplicationClass);
+            // read as the context stops, which is when the policy is asked, so that a listener added meanwhile counts,
+            // with those the restart adds
+            found = new ApplicationListeners(beanContext, isApplicationClass, changedDefinitions, unreadable);
             listeners = found;
         }
         return found;
+    }
+
+    /**
+     * The first property that a bean the registration holds, directly or through what it holds, reads through
+     * {@code @Value} or {@code @Property} outside the prefixes whose change releases it. A configuration bean it holds
+     * is read too, but not what it holds, and the properties under its own prefix, which it is bound from, are passed
+     * over: the context observes its prefix.
+     */
+    private @Nullable String propertyNotReleasing(BeanRegistration<?> registration) {
+        for (BeanDefinition<?> definition : closure(registration, true)) {
+            String ownPrefix = definition.stringValue(ConfigurationReader.class, ConfigurationReader.PREFIX).orElse(null);
+            List<AnnotationMetadata> points = new ArrayList<>();
+            for (Argument<?> argument : definition.getConstructor().getArguments()) {
+                points.add(argument.getAnnotationMetadata());
+            }
+            for (FieldInjectionPoint<?, ?> field : definition.getInjectedFields()) {
+                points.add(field.getAnnotationMetadata());
+            }
+            for (MethodInjectionPoint<?, ?> method : definition.getInjectedMethods()) {
+                points.add(method.getAnnotationMetadata());
+                for (Argument<?> argument : method.getArguments()) {
+                    points.add(argument.getAnnotationMetadata());
+                }
+            }
+            for (AnnotationMetadata point : points) {
+                String property = propertyNotReleasing(point, ownPrefix);
+                if (property != null) {
+                    return "the bean [" + definition.getBeanType().getName() + "] reads " + property;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static @Nullable String propertyNotReleasing(AnnotationMetadata point, @Nullable String ownPrefix) {
+        String property = point.stringValue(Property.class, "name").orElse(null);
+        if (property != null && !isReleasing(property) && !isUnder(property, ownPrefix)) {
+            return "the property [" + property + "]";
+        }
+        String value = point.stringValue(Value.class).orElse(null);
+        if (value == null) {
+            return null;
+        }
+        if (value.contains("#{")) {
+            return "the expression [" + value + "]";
+        }
+        Matcher placeholder = PLACEHOLDER.matcher(value);
+        while (placeholder.find()) {
+            String name = placeholder.group(1).trim();
+            if (!isReleasing(name) && !isUnder(name, ownPrefix)) {
+                return "the property [" + name + "]";
+            }
+        }
+        return null;
+    }
+
+    private static boolean isReleasing(String property) {
+        for (String prefix : RELEASING_PREFIXES) {
+            if (property.equals(prefix) || property.startsWith(prefix + '.') || property.startsWith(prefix + '[')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a property is at or under the prefix of a configuration bean, in which a {@code *} stands for any one
+     * segment, as it does in the prefix of an {@code @EachProperty}.
+     */
+    private static boolean isUnder(String property, @Nullable String prefix) {
+        if (prefix == null || prefix.isEmpty()) {
+            return false;
+        }
+        StringBuilder pattern = new StringBuilder();
+        String[] parts = prefix.split("\\*", -1);
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) {
+                pattern.append("[^.\\[\\]]+");
+            }
+            pattern.append(Pattern.quote(parts[i]));
+        }
+        pattern.append("(?:[.\\[].*)?");
+        return Pattern.matches(pattern.toString(), property);
     }
 
     /**
@@ -177,38 +345,55 @@ final class DevelopmentSqsRetentionPolicy implements BeanRetentionPolicy {
      * not retained with the bean but bound again by the next context.
      */
     private BeanDefinition<?> contextBoundDependency(BeanRegistration<?> registration) {
-        if (!(beanContext instanceof ConfigurableBeanContext configurable)) {
-            return null;
+        for (BeanDefinition<?> definition : closure(registration, false)) {
+            if (definition == registration.getBeanDefinition()) {
+                continue;
+            }
+            for (Class<?> required : definition.getRequiredComponents()) {
+                if (PropertyResolver.class.isAssignableFrom(required) || BeanLocator.class.isAssignableFrom(required)) {
+                    return definition;
+                }
+            }
         }
-        BeanDependencyGraph graph = configurable.findDependencyGraph().orElse(null);
+        return null;
+    }
+
+    /**
+     * The definition of the registration and those of the beans it holds, directly or through what it holds, as the
+     * dependency graph of the context records them, first the registration. What a configuration bean holds is passed
+     * over, as the context does: it is not retained with the bean but bound again by the next context. Without a
+     * dependency graph, only the registration.
+     *
+     * @param registration The registration
+     * @param withConfiguration Whether the configuration beans it holds are in it, without what they hold
+     */
+    private List<BeanDefinition<?>> closure(BeanRegistration<?> registration, boolean withConfiguration) {
+        BeanDependencyGraph graph = beanContext instanceof ConfigurableBeanContext configurable ? configurable.findDependencyGraph().orElse(null) : null;
         if (graph == null) {
-            return null;
+            return List.of(registration.getBeanDefinition());
         }
-        Set<BeanDefinition<?>> visited = new HashSet<>();
+        Set<BeanDefinition<?>> visited = new LinkedHashSet<>();
         Deque<BeanDefinition<?>> pending = new ArrayDeque<>();
         pending.add(registration.getBeanDefinition());
         while (!pending.isEmpty()) {
             BeanDefinition<?> definition = pending.poll();
-            if (!visited.add(definition)) {
+            if (visited.contains(definition)) {
                 continue;
             }
-            if (definition != registration.getBeanDefinition()) {
-                if (definition.hasStereotype(ConfigurationReader.class)) {
-                    continue;
+            if (definition != registration.getBeanDefinition() && definition.hasStereotype(ConfigurationReader.class)) {
+                if (withConfiguration) {
+                    visited.add(definition);
                 }
-                for (Class<?> required : definition.getRequiredComponents()) {
-                    if (PropertyResolver.class.isAssignableFrom(required) || BeanLocator.class.isAssignableFrom(required)) {
-                        return definition;
-                    }
-                }
+                continue;
             }
+            visited.add(definition);
             for (BeanDependencyGraph.BeanDependency dependency : graph.dependenciesOf(definition)) {
                 if (!dependency.lazy()) {
                     pending.add(dependency.dependency());
                 }
             }
         }
-        return null;
+        return List.copyOf(visited);
     }
 
     private String applicationClassOf(SqsClient client) {
