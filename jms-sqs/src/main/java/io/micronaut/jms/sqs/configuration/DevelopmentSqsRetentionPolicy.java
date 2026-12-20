@@ -377,23 +377,25 @@ final class DevelopmentSqsRetentionPolicy implements BeanRetentionPolicy, Applic
         pending.add(registration.getBeanDefinition());
         while (!pending.isEmpty()) {
             BeanDefinition<?> definition = pending.poll();
-            if (visited.contains(definition)) {
-                continue;
-            }
-            if (definition != registration.getBeanDefinition() && definition.hasStereotype(ConfigurationReader.class)) {
-                if (withConfiguration) {
-                    visited.add(definition);
-                }
-                continue;
-            }
-            visited.add(definition);
-            for (BeanDependencyGraph.BeanDependency dependency : graph.dependenciesOf(definition)) {
-                if (!dependency.lazy()) {
-                    pending.add(dependency.dependency());
+            boolean configuration = definition != registration.getBeanDefinition() && definition.hasStereotype(ConfigurationReader.class);
+            if (!visited.contains(definition) && (withConfiguration || !configuration)) {
+                visited.add(definition);
+                if (!configuration) {
+                    pending.addAll(eagerDependencies(graph, definition));
                 }
             }
         }
         return List.copyOf(visited);
+    }
+
+    private static List<BeanDefinition<?>> eagerDependencies(BeanDependencyGraph graph, BeanDefinition<?> definition) {
+        List<BeanDefinition<?>> dependencies = new ArrayList<>();
+        for (BeanDependencyGraph.BeanDependency dependency : graph.dependenciesOf(definition)) {
+            if (!dependency.lazy()) {
+                dependencies.add(dependency.dependency());
+            }
+        }
+        return dependencies;
     }
 
     private String applicationClassOf(SqsClient client) {

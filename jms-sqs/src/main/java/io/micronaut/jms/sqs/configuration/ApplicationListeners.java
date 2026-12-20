@@ -133,26 +133,29 @@ final class ApplicationListeners {
      * stopped made its beans of: the type and its supertypes are compared by name too.
      */
     private static boolean listens(Class<?> listened, Class<?> type) {
-        if (listened.isAssignableFrom(type)) {
-            return true;
-        }
+        return listened.isAssignableFrom(type) || hierarchyNames(type).contains(listened.getName());
+    }
+
+    /**
+     * The names of a type, its superclasses and the interfaces they implement.
+     */
+    private static Set<String> hierarchyNames(Class<?> type) {
+        Set<String> names = new HashSet<>();
+        // by class rather than name: two classes of one name from two classloaders have different supertypes
+        Set<Class<?>> visited = new HashSet<>();
         Deque<Class<?>> pending = new ArrayDeque<>();
         pending.add(type);
-        Set<Class<?>> visited = new HashSet<>();
         while (!pending.isEmpty()) {
             Class<?> current = pending.poll();
-            if (!visited.add(current)) {
-                continue;
+            if (visited.add(current)) {
+                names.add(current.getName());
+                if (current.getSuperclass() != null) {
+                    pending.add(current.getSuperclass());
+                }
+                pending.addAll(Arrays.asList(current.getInterfaces()));
             }
-            if (current.getName().equals(listened.getName())) {
-                return true;
-            }
-            if (current.getSuperclass() != null) {
-                pending.add(current.getSuperclass());
-            }
-            pending.addAll(Arrays.asList(current.getInterfaces()));
         }
-        return false;
+        return names;
     }
 
     private Set<Class<?>> madeFrom(BeanDefinition<?> definition) {
