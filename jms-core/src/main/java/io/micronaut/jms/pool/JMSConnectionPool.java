@@ -57,6 +57,9 @@ public class JMSConnectionPool extends AbstractPool<PooledObject<Connection>> im
     }
 
     private PooledConnection doCreate() {
+        if (closed) {
+            throw new MessagingSystemException("The JMS connection pool is closed");
+        }
         try {
             Connection connection = connectionFactory.createConnection();
             PooledConnection pooled = new PooledConnection(connection, this);

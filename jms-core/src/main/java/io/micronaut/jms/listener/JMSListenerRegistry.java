@@ -589,8 +589,9 @@ public class JMSListenerRegistry {
         List<HandedOver.Entry> entries = new ArrayList<>(taken.size());
         for (JMSListener listener : taken) {
             entries.add(new HandedOver.Entry(listener, pooledConnections.remove(listener),
-                dedicatedConnections.remove(listener), connectionListenedTo(listener), recovering.contains(listener)));
-            // a recovery this registry scheduled stops at its next attempt, as the listener is no longer here
+                dedicatedConnections.remove(listener), connectionListenedTo(listener)));
+            // a recovery this registry scheduled stops at its next attempt, as the listener is no longer here: the
+            // registry that adopts it checks its session
             stopListeningForErrors(listener);
         }
         return new HandedOver(entries);
@@ -606,30 +607,33 @@ public class JMSListenerRegistry {
      */
     @Internal
     public void adopt(HandedOver handedOver) {
-        boolean stopped;
+        // under the lock that shutdown takes as it starts, so that it either stops the listeners taken here or they
+        // are stopped at once
         synchronized (this) {
-            stopped = shutdown;
-        }
-        if (stopped) {
-            handedOver.stop();
-            return;
-        }
-        for (HandedOver.Entry entry : handedOver.entries) {
-            listeners.add(entry.listener);
-            if (entry.pooled != null) {
-                pooledConnections.put(entry.listener, entry.pooled);
+            if (!shutdown) {
+                handedOver.entries.forEach(this::adopt);
+                return;
             }
-            if (entry.dedicated != null) {
-                dedicatedConnections.put(entry.listener, entry.dedicated);
-            }
-            if (entry.listenedTo != null && recoveryConfiguration.isEnabled()) {
-                listenForErrors(entry.listenedTo, entry.listener);
-                if (entry.recovering && recovering.add(entry.listener)) {
-                    // the previous registry was recovering its session: this one goes on, as the provider may report
-                    // nothing more
-                    JMSException error = new JMSException("The session of the listener was being recovered when it was handed over");
-                    schedule(() -> recover(entry.listener, error, 1), Duration.ZERO, entry.listener);
-                }
+        }
+        handedOver.stop();
+    }
+
+    private void adopt(HandedOver.Entry entry) {
+        listeners.add(entry.listener);
+        if (entry.pooled != null) {
+            pooledConnections.put(entry.listener, entry.pooled);
+        }
+        if (entry.dedicated != null) {
+            dedicatedConnections.put(entry.listener, entry.dedicated);
+        }
+        if (entry.listenedTo != null && recoveryConfiguration.isEnabled()) {
+            listenForErrors(entry.listenedTo, entry.listener);
+            if (recovering.add(entry.listener)) {
+                // the previous registry may have been recovering its session, and an error reported between the
+                // hand-over and now reached neither registry: the session is checked, and recreated if it failed, as
+                // the provider may report nothing more
+                JMSException error = new JMSException("The listener was handed over to another registry");
+                schedule(() -> recover(entry.listener, error, 1), Duration.ZERO, entry.listener);
             }
         }
     }
@@ -789,35 +793,43 @@ public class JMSListenerRegistry {
             Set<PooledObject<?>> failed = Collections.newSetFromMap(new IdentityHashMap<>());
             Set<Connection> dedicated = Collections.newSetFromMap(new IdentityHashMap<>());
             for (Entry entry : entries) {
-                try {
-                    entry.listener.stop();
-                    if (entry.pooled != null) {
-                        released.add(entry.pooled);
-                    }
-                } catch (JMSException | RuntimeException e) {
-                    LOGGER.error("Failed to shutdown listener", e);
-                    if (entry.pooled != null) {
-                        failed.add(entry.pooled);
-                    }
+                // a pooled connection whose listener failed to stop may still hold its session: it is not given back
+                Set<PooledObject<?>> outcome = stop(entry.listener) ? released : failed;
+                if (entry.pooled != null) {
+                    outcome.add(entry.pooled);
                 }
                 if (entry.dedicated != null) {
                     dedicated.add(entry.dedicated);
                 }
             }
             released.removeAll(failed);
-            for (PooledObject<?> connection : released) {
-                try {
-                    connection.close();
-                } catch (JMSException | RuntimeException e) {
-                    LOGGER.error("Failed to return a listener connection to its pool", e);
-                }
+            released.forEach(connection -> close(connection, "Failed to return a listener connection to its pool"));
+            dedicated.forEach(connection -> close(connection, "Failed to close a dedicated listener connection"));
+        }
+
+        private static boolean stop(JMSListener listener) {
+            try {
+                listener.stop();
+                return true;
+            } catch (JMSException | RuntimeException e) {
+                LOGGER.error("Failed to shutdown listener", e);
+                return false;
             }
-            for (Connection connection : dedicated) {
-                try {
-                    connection.close();
-                } catch (JMSException | RuntimeException e) {
-                    LOGGER.error("Failed to close a dedicated listener connection", e);
-                }
+        }
+
+        private static void close(PooledObject<?> connection, String failure) {
+            try {
+                connection.close();
+            } catch (JMSException | RuntimeException e) {
+                LOGGER.error(failure, e);
+            }
+        }
+
+        private static void close(Connection connection, String failure) {
+            try {
+                connection.close();
+            } catch (JMSException | RuntimeException e) {
+                LOGGER.error(failure, e);
             }
         }
 
@@ -828,10 +840,9 @@ public class JMSListenerRegistry {
          * @param pooled The pooled connection to give back once it stops, or {@code null}
          * @param dedicated The dedicated connection to close once it stops, or {@code null}
          * @param listenedTo The connection whose errors make it check its session, or {@code null}
-         * @param recovering Whether the registry that handed it over was recovering its session
          */
         private record Entry(JMSListener listener, @Nullable PooledObject<?> pooled, @Nullable Connection dedicated,
-                             @Nullable Connection listenedTo, boolean recovering) {
+                             @Nullable Connection listenedTo) {
         }
     }
 }

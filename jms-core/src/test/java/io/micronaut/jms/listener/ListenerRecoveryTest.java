@@ -199,6 +199,45 @@ class ListenerRecoveryTest {
     }
 
     @Test
+    void aSessionThatFailsBetweenTheHandOverAndTheAdoptionIsRecoveredByTheRegistryThatAdoptsIt() throws JMSException {
+        StubBroker broker = new StubBroker();
+        JMSListenerRegistry previous = registry(recovery(true, 5, Duration.ofMillis(1)));
+        previous.register(broker.connection, JMSDestinationType.QUEUE, "orders", false, Session.AUTO_ACKNOWLEDGE,
+            message -> { }, null, true, Optional.empty(), null);
+        JMSListenerRegistry.HandedOver handedOver = previous.handOver(listener -> true);
+        previous.shutdown();
+
+        // the only failure the provider reports, which neither registry listens to
+        broker.sessions.get(0).broken = true;
+        if (broker.exceptionListener != null) {
+            broker.reportError(SESSION_DIED);
+        }
+        assertEquals(1, broker.sessionAttempts.get());
+
+        JMSListenerRegistry next = registry(recovery(true, 5, Duration.ofMillis(1)));
+        next.adopt(handedOver);
+
+        await(() -> broker.sessions.size() == 2 && broker.sessions.get(1).consumers.size() == 1);
+        next.shutdown();
+    }
+
+    @Test
+    void aRegistryThatShutDownStopsTheListenersItIsHandedAtOnce() throws JMSException {
+        StubBroker broker = new StubBroker();
+        JMSListenerRegistry previous = registry(recovery(true, 5, Duration.ofMillis(1)));
+        previous.register(broker.connection, JMSDestinationType.QUEUE, "orders", false, Session.AUTO_ACKNOWLEDGE,
+            message -> { }, null, true, Optional.empty(), null);
+        JMSListenerRegistry.HandedOver handedOver = previous.handOver(listener -> true);
+        previous.shutdown();
+        JMSListenerRegistry next = registry(recovery(true, 5, Duration.ofMillis(1)));
+        next.shutdown();
+
+        next.adopt(handedOver);
+
+        assertTrue(broker.sessions.get(0).closed, "the listener is stopped rather than left to a registry that shut down");
+    }
+
+    @Test
     void theRetriesStopWhenTheRegistryShutsDown() throws JMSException {
         StubBroker broker = new StubBroker();
         JMSListenerRegistry registry = registry(recovery(true, 1, Duration.ofMillis(1)));

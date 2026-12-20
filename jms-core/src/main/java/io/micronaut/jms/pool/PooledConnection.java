@@ -39,7 +39,7 @@ public class PooledConnection extends PooledObject<Connection> implements Connec
 
     private final AtomicReference<JMSException> failure = new AtomicReference<>();
     private final AtomicReference<ExceptionListener> exceptionListener = new AtomicReference<>();
-    private volatile ExceptionListener providerExceptionListener;
+    private final AtomicReference<ExceptionListener> providerExceptionListener = new AtomicReference<>();
 
     public PooledConnection(Connection connection,
                             AbstractPool<PooledObject<Connection>> connectionPool) {
@@ -107,7 +107,7 @@ public class PooledConnection extends PooledObject<Connection> implements Connec
      * @param listener the listener of the provider, or {@code null}
      */
     void setProviderExceptionListener(ExceptionListener listener) {
-        providerExceptionListener = listener;
+        providerExceptionListener.set(listener);
         exceptionListener.set(listener);
     }
 
@@ -123,7 +123,7 @@ public class PooledConnection extends PooledObject<Connection> implements Connec
      * Replaces the exception listener that a borrower set by the one the connection factory of the provider had set.
      */
     void restoreProviderExceptionListener() {
-        exceptionListener.set(providerExceptionListener);
+        exceptionListener.set(providerExceptionListener.get());
     }
 
     /**
