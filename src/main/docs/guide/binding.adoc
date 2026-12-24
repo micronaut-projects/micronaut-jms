@@ -17,7 +17,7 @@ This consumer can access the user-supplied header values as well as several head
 snippet::io.micronaut.jms.docs.binding.MapConsumer[tags="imports,clazz", project-base="docs-examples/example"]
 
 [.lang-typescript]
-NOTE: TypeScript has the types `int` and `long` of the module `micronaut` and `number`, which is a Java `double`. It has none for a `byte`, a `short` or a `float`, so a producer cannot send a header of these types, and JMS does not let a listener read an `int` as a `short` or a `double` as a `float`. A listener can receive such headers from others: a `byte` or a `short` as `int`, and a `float` as `number`.
+NOTE: TypeScript has the types `int` and `long` of the module `micronaut` and `number`, which is a Java `double`. It has none for a `byte`, a `short` or a `float`, so a producer cannot send a header of these types. The `MapConsumer` of the other languages, which requires such headers, cannot receive the messages of this producer unless those parameters are removed. JMS also does not let a listener read an `int` as a `short` or a `double` as a `float`. A listener can receive such headers from others: a `byte` or a `short` as `int`, and a `float` as `number`.
 
 === Session
 
