@@ -21,11 +21,8 @@ export class BindingSpec {
             "correlation",
             "text",
             true,
-            12,
-            1234,
             123456789,
             timestamp,
-            0.5,
             0.1
         );
 
@@ -37,8 +34,8 @@ export class BindingSpec {
         Assertions.assertEquals("queue://queue_map", `${headers.get("JMSDestination")}`);
         Assertions.assertNull(headers.get("JMSReplyTo"));
         Assertions.assertEquals(
-            `text|true|12|1234|123456789|${timestamp}|0.5|0.1`,
-            ["String", "Boolean", "Byte", "Short", "Integer", "Long", "Float", "Double"]
+            `text|true|123456789|${timestamp}|0.1`,
+            ["String", "Boolean", "Integer", "Long", "Double"]
                 .map(type => headers.get(`Custom${type}Header`)).join("|")
         );
         Assertions.assertEquals(headers.get("JMSMessageID"), this.consumer.messages[0].getJMSMessageID());

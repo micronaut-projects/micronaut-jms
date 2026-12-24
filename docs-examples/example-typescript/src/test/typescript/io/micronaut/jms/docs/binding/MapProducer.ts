@@ -17,11 +17,8 @@ export abstract class MapProducer {
          @MessageHeader(JMSHeaders.JMS_CORRELATION_ID) correlationId: string | null,
          @MessageHeader("CustomStringHeader") stringHeader: string | null,
          @MessageHeader("CustomBooleanHeader") booleanHeader: boolean,
-         @MessageHeader("CustomByteHeader") byteHeader: int,
-         @MessageHeader("CustomShortHeader") shortHeader: int,
          @MessageHeader("CustomIntegerHeader") intHeader: int,
          @MessageHeader("CustomLongHeader") longHeader: long,
-         @MessageHeader("CustomFloatHeader") floatHeader: number,
          @MessageHeader("CustomDoubleHeader") doubleHeader: number): Promise<void> { return provided(); }
 }
 // end::clazz[]

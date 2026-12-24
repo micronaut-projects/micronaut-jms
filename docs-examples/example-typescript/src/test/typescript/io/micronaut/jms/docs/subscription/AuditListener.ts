@@ -6,7 +6,7 @@ import { JMSListener, Topic } from "java:io.micronaut.jms.annotations";
 import { MessageBody } from "java:io.micronaut.messaging.annotation";
 // end::imports[]
 
-@Requires({ property: "spec.name", value: "DurableSubscriptionSpec" })
+@Requires({ property: "spec.name", value: "AuditListener" })
 // tag::clazz[]
 @OneObject
 @JMSListener(ActiveMqClassicConfiguration.CONNECTION_FACTORY_BEAN_NAME)

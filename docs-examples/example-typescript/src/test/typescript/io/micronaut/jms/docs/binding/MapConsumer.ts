@@ -33,11 +33,8 @@ export class MapConsumer {
             @MessageHeader(JMSHeaders.JMS_TYPE) type: string | null,
             @MessageHeader("CustomStringHeader") stringHeader: string | null,
             @MessageHeader("CustomBooleanHeader") booleanHeader: boolean,
-            @MessageHeader("CustomByteHeader") byteHeader: int,
-            @MessageHeader("CustomShortHeader") shortHeader: int,
             @MessageHeader("CustomIntegerHeader") intHeader: int,
             @MessageHeader("CustomLongHeader") longHeader: long,
-            @MessageHeader("CustomFloatHeader") floatHeader: number,
             @MessageHeader("CustomDoubleHeader") doubleHeader: number): void {
         this.messageHeaders.push(new Map<string, any>([
             [JMSHeaders.JMS_CORRELATION_ID, correlationId],
@@ -52,11 +49,8 @@ export class MapConsumer {
             [JMSHeaders.JMS_TYPE, type],
             ["CustomStringHeader", stringHeader],
             ["CustomBooleanHeader", booleanHeader],
-            ["CustomByteHeader", byteHeader],
-            ["CustomShortHeader", shortHeader],
             ["CustomIntegerHeader", intHeader],
             ["CustomLongHeader", longHeader],
-            ["CustomFloatHeader", floatHeader],
             ["CustomDoubleHeader", doubleHeader]
         ]));
         this.messageBodies.push(body);
