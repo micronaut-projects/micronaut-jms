@@ -31,11 +31,6 @@ To listen to JMS messages you can use the ann:jms.annotation.JMSListener[] annot
 
 The following example will listen for messages published by the `TextProducer` in the previous section:
 
-[.multi-language-text.lang-scala]
---
-NOTE: Micronaut Scala 1.0.0-M3 cannot compile a class annotated with `@JMSListener`, so the listener examples of this guide have no Scala version yet. Producers, serializers and customized connection factories work.
---
-
 snippet::io.micronaut.jms.docs.quickstart.TextConsumer[tags="imports,clazz", project-base="docs-examples/example"]
 
 <1> The ann:jms.annotation.JMSListener[] is used to designate the bean as a message listener.

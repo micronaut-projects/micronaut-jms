@@ -19,7 +19,7 @@ json-api = '1.1.4'
 jcl-slf4j = '2.0.20'
 jsr305 = "3.0.2"
 spotbugs = "4.10.5"
-micronaut-scala = "1.0.0-M3"
+micronaut-scala = "1.0.0-M4"
 # The compiler plugin of Micronaut Scala is published once per Scala version, so this must be a version it supports
 scala = "3.9.0"
 

@@ -1,17 +1,16 @@
 package io.micronaut.jms.docs.serdes
 
 import io.micronaut.jms.docs.AbstractJmsSpec
-import org.junit.jupiter.api.Assertions.assertEquals
+import org.awaitility.Awaitility.await
 import org.junit.jupiter.api.Test
+
+import java.util.concurrent.TimeUnit.SECONDS
 
 class SerdesSpec extends AbstractJmsSpec:
 
   @Test
-  def theSerializerOfTheDestinationIsUsed(): Unit =
+  def theSerializerAndDeserializerOfTheDestinationAreUsed(): Unit =
     applicationContext.getBean(classOf[TagProducer]).send(List("jms", "oracle"))
 
-    val serdes = applicationContext.getBean(classOf[CsvSerdes])
-    val messages = receive("tags", 1) { message =>
-      (message.getBody(classOf[String]), serdes.deserialize(message, classOf[List[String]]))
-    }
-    assertEquals(Seq(("jms,oracle", List("jms", "oracle"))), messages)
+    val listener = applicationContext.getBean(classOf[TagListener])
+    await().atMost(20, SECONDS).until(() => listener.received == java.util.List.of(List("jms", "oracle")))

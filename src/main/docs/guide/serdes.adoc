@@ -12,11 +12,6 @@ snippet::io.micronaut.jms.docs.serdes.TagProducer[tags="imports,clazz", project-
 
 The `deserializer` member of a listener method names the bean that converts the messages it receives into its `@MessageBody` argument. The other arguments are bound as usual:
 
-[.multi-language-text.lang-scala]
---
-NOTE: This example has no Scala version yet, because Micronaut Scala 1.0.0-M3 cannot compile a class annotated with `@JMSListener`.
---
-
 snippet::io.micronaut.jms.docs.serdes.TagListener[tags="imports,clazz", project-base="docs-examples/example"]
 
 <1> The bodies of the messages of this method are read by the `csv` deserializer.

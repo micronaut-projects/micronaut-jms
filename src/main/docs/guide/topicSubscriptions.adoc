@@ -25,11 +25,6 @@ Set `subscription` to name the subscription, then choose its kind with `durable`
 
 The following listener keeps an audit of every order, including the ones published while the application was down:
 
-[.multi-language-text.lang-scala]
---
-NOTE: This example has no Scala version yet, because Micronaut Scala 1.0.0-M3 cannot compile a class annotated with `@JMSListener`.
---
-
 snippet::io.micronaut.jms.docs.subscription.AuditListener[tags="imports,clazz", project-base="docs-examples/example"]
 
 <1> `subscription` names the durable subscription, and `durable = true` asks the broker to keep its messages.
