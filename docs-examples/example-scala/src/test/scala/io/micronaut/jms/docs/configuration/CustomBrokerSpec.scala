@@ -7,6 +7,8 @@ import jakarta.jms.XAConnection
 import org.junit.jupiter.api.Assertions.assertInstanceOf
 import org.junit.jupiter.api.Test
 
+import scala.util.Using
+
 class CustomBrokerSpec extends AbstractJmsSpec:
 
   @Test
@@ -14,5 +16,6 @@ class CustomBrokerSpec extends AbstractJmsSpec:
     val connectionPool = applicationContext.getBean(
       classOf[JMSConnectionPool], Qualifiers.byName("activeMQXAConnectionFactory"))
 
-    val connection = assertInstanceOf(classOf[PooledConnection], connectionPool.createConnection())
-    assertInstanceOf(classOf[XAConnection], connection.get)
+    Using.resource(connectionPool.createConnection()) { connection =>
+      assertInstanceOf(classOf[XAConnection], assertInstanceOf(classOf[PooledConnection], connection).get)
+    }

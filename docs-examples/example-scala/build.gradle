@@ -10,7 +10,6 @@ dependencies {
     scalaCompilerPlugins "io.micronaut.scala:micronaut-inject-scala_${scalaVersion}:${libs.versions.micronaut.scala.get()}"
 
     testImplementation libs.scala3.library
-    testImplementation libs.awaitility
     testRuntimeOnly libs.micronaut.runtime.scala
 }
 
