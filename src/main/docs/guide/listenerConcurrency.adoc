@@ -1,5 +1,10 @@
 A listener method consumes messages on one session, one message at a time. To handle messages concurrently, set `consumers` on `@Queue` to the number of consumers to start, each with its own session. The consumers of a listener method share one connection, so the method takes a single connection from the pool however many consumers it has:
 
+[.multi-language-text.lang-scala]
+--
+NOTE: This example has no Scala version yet, because Micronaut Scala 1.0.0-M3 cannot compile a class annotated with `@JMSListener`.
+--
+
 snippet::io.micronaut.jms.docs.concurrency.JobListener[tags="imports,clazz", project-base="docs-examples/example"]
 
 <1> Three consumers receive the messages of the `jobs` queue, so up to three jobs run at once.
