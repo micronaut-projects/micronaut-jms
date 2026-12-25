@@ -41,6 +41,7 @@ import io.micronaut.jms.pool.JMSConnectionPool;
 import io.micronaut.jms.serdes.Deserializer;
 import io.micronaut.jms.util.Assert;
 import io.micronaut.messaging.annotation.MessageBody;
+import jakarta.annotation.PreDestroy;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,11 +52,15 @@ import jakarta.jms.MessageListener;
 import jakarta.jms.Session;
 import java.lang.annotation.Annotation;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -78,6 +83,14 @@ public abstract class AbstractJMSListenerMethodProcessor<T extends Annotation>
 
     private final JMSArgumentBinderRegistry jmsArgumentBinderRegistry;
     private final Class<T> clazz;
+    private final List<ExecutorService> createdExecutors = new CopyOnWriteArrayList<>();
+    /**
+     * The listener definitions this processor was given and the listeners it registered for them, which the
+     * development reloader reads: a listener that other code registered through the registry is not among them.
+     */
+    private final Set<BeanDefinition<?>> givenDefinitions = ConcurrentHashMap.newKeySet();
+    private final Set<io.micronaut.jms.listener.JMSListener> registeredListeners =
+        Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
 
     protected AbstractJMSListenerMethodProcessor(BeanContext beanContext,
                                                  JMSArgumentBinderRegistry registry,
@@ -95,6 +108,7 @@ public abstract class AbstractJMSListenerMethodProcessor<T extends Annotation>
         if (listenerAnnotation == null) {
             return;
         }
+        givenDefinitions.add(beanDefinition);
 
         String connectionFactoryName = listenerAnnotation.getRequiredValue(String.class);
 
@@ -108,7 +122,61 @@ public abstract class AbstractJMSListenerMethodProcessor<T extends Annotation>
 
     protected abstract ExecutorService getExecutorService(AnnotationValue<T> value);
 
+    /**
+     * Records an executor that this processor created for a listener, rather than one it found as a bean, so that it
+     * is shut down when the processor is destroyed with its context.
+     *
+     * @param executor The executor this processor created
+     * @return The executor
+     * @since 5.3.0
+     */
+    protected final ExecutorService created(ExecutorService executor) {
+        createdExecutors.add(executor);
+        return executor;
+    }
+
+    /**
+     * Shuts down the executors this processor {@link #created(ExecutorService) created}, which nothing else shuts
+     * down: their threads would otherwise outlive the context. The executors finish the messages they were given. An
+     * executor found as a bean is left to its context.
+     *
+     * @since 5.3.0
+     */
+    @PreDestroy
+    protected void shutdownCreatedExecutors() {
+        for (ExecutorService executor : createdExecutors) {
+            executor.shutdown();
+        }
+        createdExecutors.clear();
+    }
+
     protected abstract JMSDestinationType getDestinationType();
+
+    /**
+     * @return The annotation of the methods this processor registers listeners for
+     */
+    final Class<T> annotationType() {
+        return clazz;
+    }
+
+    /**
+     * @param definition A listener definition
+     * @return Whether this processor was given a method of the definition
+     */
+    final boolean wasGiven(BeanDefinition<?> definition) {
+        return givenDefinitions.contains(definition);
+    }
+
+    /**
+     * @return The listeners this processor registered, by identity
+     */
+    final Set<io.micronaut.jms.listener.JMSListener> registeredListeners() {
+        synchronized (registeredListeners) {
+            Set<io.micronaut.jms.listener.JMSListener> copy = Collections.newSetFromMap(new IdentityHashMap<>());
+            copy.addAll(registeredListeners);
+            return copy;
+        }
+    }
 
     private void validateArguments(ExecutableMethod<?, ?> method) {
         Stream.of(method.getArguments())
@@ -277,6 +345,7 @@ public abstract class AbstractJMSListenerMethodProcessor<T extends Annotation>
                     transacted, acknowledgeMode, listener, executor, true, messageSelector, subscription, consumers)) {
                 registeredListener.addSuccessHandlers(successHandlers);
                 registeredListener.addErrorHandlers(errorHandlers);
+                registeredListeners.add(registeredListener);
             }
         } catch (JMSException e) {
             logger.error("Failed to register listener for destination " + destination, e);

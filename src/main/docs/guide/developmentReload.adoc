@@ -1,0 +1,20 @@
+In development mode, the listeners follow code changes without the application restarting where they can, and the connection pool survives the restarts that remain. None of this applies outside development mode.
+
+=== What Restarts the Listeners
+
+A change applied in place, without restarting the application, restarts the listeners when it touches one of these:
+
+* a `@JMSListener` class, or a listener definition registered or removed while the application runs
+* a `Serializer`, a `Deserializer`, an error or success handler, a `JMSMessageObserver`, or the factory method that produces one of them
+
+Restarting the listeners recreates the `JMSListenerRegistry`, which stops every listener it started, then the beans that changed, then the queue and topic listener processors, which register the listeners again. A deserializer or other bean that a changed factory method produced is created again, so the restarted listeners decode with the new one. The registry is recreated as a whole, so a change to one listener restarts all of them.
+
+A consumer that your code registered through the `JMSListenerRegistry` methods, rather than through `@Queue` or `@Topic`, keeps running: it's handed over to the new registry. It keeps the global handlers and observers it was registered with.
+
+A change that touches none of these leaves the listeners running. The `@JMSProducer` clients resolve their serializer and connection pool on each call, so they aren't restarted, but they keep the observers they found on their first send until the application restarts.
+
+=== What Survives a Restart
+
+When a change restarts the application, the new application context starts its own listeners, and the one it replaces stops its listeners as it stops.
+
+The ActiveMQ Artemis and ActiveMQ "Classic" connection factories, and the connection pools made from them, are kept across the restart, with their open connections, so that the new listeners don't have to connect again. An exception listener that the stopped application set on a pooled connection is removed as the new application context takes the pool over. A change to a property under `micronaut.jms`, such as `micronaut.jms.max-pool-size` or a broker's connection string, releases them, and the new application context creates them from the changed configuration. A released ActiveMQ "Classic" pool closes its connections, both the idle ones and the ones it lent, since that connection factory doesn't close them itself.
