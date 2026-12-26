@@ -40,13 +40,3 @@ micronautBuild {
     importMicronautCatalog("micronaut-micrometer")
     importMicronautCatalog("micronaut-tracing")
 }
-
-dependencyResolutionManagement {
-    repositories {
-        maven {
-            name = providers.gradleProperty('mavenCentralMirrorName').get()
-            url = uri(providers.gradleProperty('mavenCentralMirrorUrl').get())
-        }
-        mavenCentral()
-    }
-}
