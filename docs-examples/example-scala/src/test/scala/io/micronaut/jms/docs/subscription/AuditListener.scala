@@ -10,6 +10,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 // end::imports[]
 
 @Requires(property = "spec.name", value = "DurableSubscriptionSpec")
+@Requires(property = "audit.enabled", value = "true")
 // tag::clazz[]
 @JMSListener(CONNECTION_FACTORY_BEAN_NAME)
 class AuditListener:

@@ -17,11 +17,11 @@ class AsyncProducerSpec extends AbstractJmsSpec:
     val producer = applicationContext.getBean(classOf[ReceiptProducer])
     val listener = applicationContext.getBean(classOf[ReceiptListener])
 
-    producer.sendAsync("receipt 1").join()
+    producer.sendAsync("receipt 1").get(20, SECONDS)
     val publisher = producer.sendReactive("receipt 2")
     Thread.sleep(500)
     assertFalse(listener.received.contains("receipt 2"), "a publisher sends once subscribed")
-    complete(publisher).join()
+    complete(publisher).get(20, SECONDS)
 
     await().atMost(20, SECONDS).until(() => listener.received.asScala.toSet == Set("receipt 1", "receipt 2"))
 
