@@ -1,0 +1,22 @@
+package io.micronaut.jms.docs.producer
+
+import io.micronaut.context.annotation.Requires
+// tag::imports[]
+import io.micronaut.jms.activemq.classic.configuration.ActiveMqClassicConfiguration.CONNECTION_FACTORY_BEAN_NAME
+import io.micronaut.jms.annotations.{JMSListener, Queue}
+import io.micronaut.messaging.annotation.MessageBody
+
+import java.util.concurrent.CopyOnWriteArrayList
+// end::imports[]
+
+@Requires(property = "spec.name", value = "AsyncProducerSpec")
+// tag::clazz[]
+@JMSListener(CONNECTION_FACTORY_BEAN_NAME)
+class ReceiptListener:
+
+  val received = CopyOnWriteArrayList[String]()
+
+  @Queue("receipts")
+  def receive(@MessageBody receipt: String): Unit =
+    received.add(receipt)
+// end::clazz[]

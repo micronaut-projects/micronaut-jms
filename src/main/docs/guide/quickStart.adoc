@@ -23,7 +23,7 @@ snippet::io.micronaut.jms.docs.quickstart.TextProducer[tags="imports,clazz", pro
 
 At compile time Micronaut will produce an implementation of the interface. You can retrieve an instance of `TextProducer` either by looking up the bean from the link:{apimicronaut}context/ApplicationContext.html[ApplicationContext] or with dependency injection:
 
-snippet::io.micronaut.jms.docs.quickstart.QuickstartSpec[tags="producer", project-base="docs-examples/example"]
+snippet::io.micronaut.jms.docs.quickstart.QuickstartSpec[tags="producer", indent=0, project-base="docs-examples/example"]
 
 == Creating a JMS Consumer with @JMSListener
 
