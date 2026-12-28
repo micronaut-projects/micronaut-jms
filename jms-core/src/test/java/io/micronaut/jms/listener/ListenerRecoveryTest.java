@@ -226,7 +226,7 @@ class ListenerRecoveryTest {
     }
 
     @Test
-    void aListenerHandedOverWithoutAFailureIsAdoptedWithoutProbingItsSession() throws JMSException {
+    void aListenerHandedOverWithoutAFailureIsAdoptedWithoutProbingItsSession() throws Exception {
         StubBroker broker = new StubBroker();
         ExceptionListener application = e -> { };
         broker.exceptionListener = application;
@@ -238,7 +238,7 @@ class ListenerRecoveryTest {
         JMSListenerRegistry next = registry(recovery(true, 5, Duration.ofMillis(1)));
 
         next.adopt(handedOver);
-        sleep(Duration.ofMillis(50));
+        next.awaitChecks(Duration.ofSeconds(5));
 
         // the session may be delivering a message on the thread of the provider: it is left alone
         assertEquals(List.of("orders"), broker.sessions.get(0).queues, "only the registration looked the destination up");
@@ -265,7 +265,7 @@ class ListenerRecoveryTest {
     }
 
     @Test
-    void anErrorThatReachesTheHandOverAfterTheAdoptionGoesToTheRegistryThatAdoptedTheListeners() throws JMSException {
+    void anErrorThatReachesTheHandOverAfterTheAdoptionGoesToTheRegistryThatAdoptedTheListeners() throws Exception {
         StubBroker broker = new StubBroker();
         JMSListenerRegistry previous = registry(recovery(true, 5, Duration.ofMillis(1)));
         for (String queue : List.of("orders", "invoices")) {
@@ -278,7 +278,7 @@ class ListenerRecoveryTest {
         ExceptionListener startedBefore = broker.exceptionListener;
         JMSListenerRegistry next = registry(recovery(true, 5, Duration.ofMillis(1)));
         next.adopt(handedOver);
-        sleep(Duration.ofMillis(50));
+        next.awaitChecks(Duration.ofSeconds(5));
         assertEquals(2, broker.sessions.size(), "no session was probed or recreated on adoption");
 
         broker.sessions.forEach(session -> session.broken = true);
@@ -291,7 +291,7 @@ class ListenerRecoveryTest {
     }
 
     @Test
-    void registriesSharingAConnectionHandedOverAndAdoptedTogetherLeaveOnlyTheExceptionListenerOfTheApplication() throws JMSException {
+    void registriesSharingAConnectionHandedOverAndAdoptedTogetherLeaveOnlyTheExceptionListenerOfTheApplication() throws Exception {
         StubBroker broker = new StubBroker();
         ExceptionListener application = e -> { };
         broker.exceptionListener = application;
@@ -308,7 +308,9 @@ class ListenerRecoveryTest {
         next.get(0).adopt(handedOver.get(0));
         previous.forEach(JMSListenerRegistry::shutdown);
         next.get(1).adopt(handedOver.get(1));
-        sleep(Duration.ofMillis(50));
+        for (JMSListenerRegistry registry : next) {
+            registry.awaitChecks(Duration.ofSeconds(5));
+        }
         broker.sessions.forEach(session -> session.broken = true);
         broker.reportError(SESSION_DIED);
         await(() -> broker.sessions.size() == 4);
@@ -400,7 +402,7 @@ class ListenerRecoveryTest {
     }
 
     @Test
-    void anErrorThatReachesThePreviousRegistryAfterTheAdoptionGoesToTheRegistryThatAdoptedTheListener() throws JMSException {
+    void anErrorThatReachesThePreviousRegistryAfterTheAdoptionGoesToTheRegistryThatAdoptedTheListener() throws Exception {
         StubBroker broker = new StubBroker();
         JMSListenerRegistry previous = registry(recovery(true, 5, Duration.ofMillis(1)));
         previous.register(broker.connection, JMSDestinationType.QUEUE, "orders", false, Session.AUTO_ACKNOWLEDGE,
@@ -411,7 +413,7 @@ class ListenerRecoveryTest {
         previous.shutdown();
         JMSListenerRegistry next = registry(recovery(true, 5, Duration.ofMillis(1)));
         next.adopt(handedOver);
-        sleep(Duration.ofMillis(50));
+        next.awaitChecks(Duration.ofSeconds(5));
         assertEquals(1, broker.sessions.size(), "no session was recreated on adoption");
 
         broker.sessions.get(0).broken = true;
