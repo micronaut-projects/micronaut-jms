@@ -1,18 +1,18 @@
 [versions]
 managed-jakarta-jms-api = '3.1.0'
-managed-activemq-jakarta = '6.4.0'
-managed-artemis-jakarta-client = '2.57.0'
+managed-activemq-jakarta = '6.4.1'
+managed-artemis-jakarta-client = '2.58.0'
 micronaut = "5.3.3"
 micronaut-platform = "5.2.9"
 micronaut-test = "5.1.0"
 micronaut-logging = "2.1.0"
 micronaut-validation = "5.2.1"
-micronaut-aws = "5.1.1"
-micronaut-micrometer = "6.1.2"
-micronaut-tracing = "8.3.0"
+micronaut-aws = "5.1.2"
+micronaut-micrometer = "6.2.0"
+micronaut-tracing = "8.4.0"
 micronaut-gradle-plugin = "5.1.0"
 amazon-sqs-messaging = '2.1.5'
-awaitility = '4.3.0'
+awaitility = '4.4.1'
 commons-pool2 = '2.13.1'
 graal-svm = "25.0.5"
 json-api = '1.1.4'
