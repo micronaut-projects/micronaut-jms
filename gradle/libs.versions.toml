@@ -19,6 +19,9 @@ json-api = '1.1.4'
 jcl-slf4j = '2.0.20'
 jsr305 = "3.0.2"
 spotbugs = "4.10.5"
+micronaut-scala = "1.0.0-M4"
+# The compiler plugin of Micronaut Scala is published once per Scala version, so this must be a version it supports
+scala = "3.9.0"
 
 [libraries]
 managed-artemis-jakarta-client = { module = 'org.apache.activemq:artemis-jakarta-client', version.ref = 'managed-artemis-jakarta-client' }
@@ -48,5 +51,7 @@ testcontainers = { module = "org.testcontainers:testcontainers" }
 testcontainers-localstack = { module = "org.testcontainers:testcontainers-localstack" }
 testcontainers-activemq = { module = "org.testcontainers:testcontainers-activemq" }
 testcontainers-junit-jupiter = { module = "org.testcontainers:testcontainers-junit-jupiter"}
+micronaut-runtime-scala = { module = "io.micronaut.scala:micronaut-runtime-scala", version.ref = "micronaut-scala" }
+scala3-library = { module = "org.scala-lang:scala3-library_3", version.ref = "scala" }
 #plugins
 micronaut-gradle-plugin = { module = 'io.micronaut.gradle:micronaut-gradle-plugin', version.ref = 'micronaut-gradle-plugin' }
