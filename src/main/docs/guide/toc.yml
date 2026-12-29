@@ -20,5 +20,6 @@ listenerConcurrency: Listener Concurrency and Transacted Sends
 healthAndMetrics: Health, Metrics and Tracing
 topicSubscriptions: Durable and Shared Topic Subscriptions
 listenerRecovery: Listener Session Recovery
+developmentReload: Development Mode Reloading
 graalvm: GraalVM support
 repository: Repository

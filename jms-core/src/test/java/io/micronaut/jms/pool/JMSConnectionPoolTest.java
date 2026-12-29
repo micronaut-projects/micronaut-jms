@@ -114,6 +114,36 @@ class JMSConnectionPoolTest {
     }
 
     @Test
+    void closingThePoolClosesItsIdleAndLentConnectionsAndLendsNoMore() throws JMSException {
+        JMSConnectionPool pool = new JMSConnectionPool(factory(), 0, 2);
+        Connection lent = pool.createConnection();
+        Connection idle = pool.createConnection();
+        idle.close();
+
+        pool.close();
+
+        assertTrue(connections.get(0).closed, "the lent connection is closed");
+        assertTrue(connections.get(1).closed, "the idle connection is closed");
+        // given back after the pool closed: discarded, not lent again
+        lent.close();
+        assertThrows(RuntimeException.class, pool::createConnection, "a closed pool opens no connection");
+        assertEquals(2, connections.size(), "a closed pool asks the provider for no connection");
+    }
+
+    @Test
+    void theExceptionListenerOfTheProviderIsRestoredInPlaceOfOneABorrowerLeft() throws JMSException {
+        providerListener = exception -> { };
+        JMSConnectionPool pool = new JMSConnectionPool(factory(), 0, 1);
+        Connection connection = pool.createConnection();
+        connection.setExceptionListener(exception -> { });
+        connection.close();
+
+        pool.restoreProviderExceptionListeners();
+
+        assertSame(providerListener, pool.createConnection().getExceptionListener());
+    }
+
+    @Test
     void aPoolThatDoesNotValidateItsObjectsReusesEveryReleasedObject() throws JMSException {
         AbstractPool<PooledObject<String>> pool = new AbstractPool<>(0, 1) {
             @Override
