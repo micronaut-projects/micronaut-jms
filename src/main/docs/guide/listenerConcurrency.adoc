@@ -2,18 +2,40 @@ A listener method consumes messages on one session, one message at a time. To ha
 
 snippet::io.micronaut.jms.docs.concurrency.JobListener[tags="imports,clazz", project-base="docs-examples/example"]
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
+--
 <1> Three consumers receive the messages of the `jobs` queue, so up to three jobs run at once.
 <2> Each consumer has its own session, which a `Session` parameter receives.
+--
+
+[.lang-typescript]
+--
+<1> Three consumers receive the messages of the `jobs` queue, so up to three jobs run at once. `@ExecuteOn` runs the method on the thread of the consumer, where it may block.
+<2> Each consumer has its own session, which a `Session` parameter receives. `JobLog` is a bean marked `@OneObject`, which all consumers share.
+--
 
 Before setting `consumers` above 1, note that:
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
+--
 * The listener bean is still a single instance, and its method now runs on several threads at once, one per consumer. The listener must be thread-safe: the example guards its state with a synchronized set and an atomic counter (a lock in Python).
+--
+
+[.lang-typescript]
+--
+* Do not mark the listener `@OneObject`: all its messages would be handled on one event loop, one after another. Keep the state that the consumers share in another bean, as the example does.
+--
+
 * Messages are no longer processed in the order they were sent, since each consumer handles the next message it receives while the others are still busy.
 * If a consumer fails to start, the method keeps none of its consumers: the consumers already started are stopped and their connection is given back (returned to the pool, or closed if it is dedicated). A `JMSException` is logged and the application starts without the method's consumers; any other failure stops startup.
 
 On a topic, every consumer of a plain subscription receives every message, so `consumers` above 1 requires a shared subscription (see <<topicSubscriptions, Durable and Shared Topic Subscriptions>>), whose consumers share the messages. An unshared durable subscription allows only one consumer. A shared subscription with a client ID can have several consumers: they share the one connection that holds the client ID.
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
 Producer methods send each message on a session of their own. With `transacted = true`, the session is transacted and the send is committed before the method returns:
+
+[.lang-typescript]
+Producer methods send each message on a session of their own. With `transacted = true`, the session is transacted and the send is committed before the `Promise` is fulfilled, so `await` it before you go on with work that depends on the message:
 
 snippet::io.micronaut.jms.docs.concurrency.JobProducer[tags="imports,clazz", project-base="docs-examples/example"]
 

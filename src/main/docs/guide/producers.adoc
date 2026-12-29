@@ -1,11 +1,24 @@
 === Asynchronous producer methods
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
 Producer methods can return a `CompletableFuture` or another `CompletionStage`, or a Reactive Streams `Publisher` such as a Reactor `Mono`, instead of `void`:
+
+[.lang-typescript]
+An event loop must not block, so producer methods return a `Promise` or an `AsyncIterable`:
 
 snippet::io.micronaut.jms.docs.producer.ReceiptProducer[tags="imports,clazz", project-base="docs-examples/example"]
 
+[.lang-java.lang-kotlin.lang-groovy.lang-python]
+--
 <1> The message is sent on the `blocking` executor, since JMS sends block. The future completes once the message is sent, or completes exceptionally if the send fails.
 <2> The message is sent when the publisher is subscribed to. The publisher then completes without emitting an item, or signals the error.
+--
+
+[.lang-typescript]
+--
+<1> The message is sent on the `blocking` executor, since JMS sends block. The promise is fulfilled once the message is sent, or rejected if the send fails.
+<2> The message is sent when the `AsyncIterable` is read with `for await`, which ends without a value once the message is sent, or throws the error.
+--
 
 The propagated context of the caller, for example the current trace with Micronaut Tracing, follows the send to the executor. It is the context of the code that called the method, also when a returned publisher is subscribed to on another thread. Invalid arguments, such as an unknown delivery mode, complete the future exceptionally or make the publisher signal the error, rather than being thrown by the call.
 

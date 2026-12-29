@@ -15,6 +15,9 @@ To create a JMS client that sends messages, define an interface annotated with `
 [.lang-python]
 NOTE: In Python the producer is an abstract class (`ABC`) whose `@abstractmethod` methods have `...` bodies; the parameter binding annotations are applied with `typing.Annotated`.
 
+[.lang-typescript]
+NOTE: The producer is an abstract class whose methods return `provided()`; Micronaut generates the implementation. Sending blocks, and an event loop must not block, so the methods return a `Promise`: see <<producers, Producers>>.
+
 snippet::io.micronaut.jms.docs.quickstart.TextProducer[tags="imports,clazz", project-base="docs-examples/example"]
 
 <1> The `JMSProducer` annotation designates this interface as a client.
@@ -23,7 +26,7 @@ snippet::io.micronaut.jms.docs.quickstart.TextProducer[tags="imports,clazz", pro
 
 At compile time Micronaut will produce an implementation of the interface. You can retrieve an instance of `TextProducer` either by looking up the bean from the link:{apimicronaut}context/ApplicationContext.html[ApplicationContext] or with dependency injection:
 
-snippet::io.micronaut.jms.docs.quickstart.QuickstartSpec[tags="producer", project-base="docs-examples/example"]
+snippet::io.micronaut.jms.docs.quickstart.QuickstartSpec[tags="producer", indent=0, project-base="docs-examples/example"]
 
 == Creating a JMS Consumer with @JMSListener
 
@@ -36,3 +39,9 @@ snippet::io.micronaut.jms.docs.quickstart.TextConsumer[tags="imports,clazz", pro
 <1> The ann:jms.annotation.JMSListener[] is used to designate the bean as a message listener.
 <2> The ann:jms.annotation.Queue[] annotation is used to indicate which queue to subscribe to.
 <3> The `receive` method accepts a single parameter which is the payload of the message.
+
+[.lang-typescript]
+NOTE: Each event loop has its own instance of a bean, and any of them can receive a message. A listener that keeps what it receives in a field needs `@OneObject`, as here. A listener that keeps no state does not.
+
+[.lang-typescript]
+IMPORTANT: Do not make a listener method `async`. The message counts as handled when the method returns: the success handlers are called, and with `transacted = true` the transaction is committed. A failure after an `await` does not reach the error handlers and rolls nothing back. If the listener has to wait for something, call an API that blocks, in a method that is not `async` and is annotated with `@ExecuteOn(TaskExecutors.BLOCKING)`: it runs on the thread of the consumer, which may block. The listener must then not be annotated with `@OneObject`, which always runs on its event loop.

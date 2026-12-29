@@ -10,7 +10,7 @@ pluginManagement {
 }
 
 plugins {
-    id("io.micronaut.build.shared.settings") version "8.3.0"
+    id("io.micronaut.build.shared.settings") version "8.4.0"
 }
 
 rootProject.name = 'jms-parent'
@@ -25,6 +25,7 @@ include 'docs-examples:example-groovy'
 include 'docs-examples:example-java'
 include 'docs-examples:example-kotlin'
 include 'docs-examples:example-python'
+include 'docs-examples:example-typescript'
 include 'tests:tasks-sqs'
 include 'tests:tasks-activemq-artemis'
 include 'tests:tasks-activemq-classic'
@@ -38,4 +39,6 @@ micronautBuild {
     importMicronautCatalog("micronaut-aws")
     importMicronautCatalog("micronaut-micrometer")
     importMicronautCatalog("micronaut-tracing")
+    // until Micronaut Core 5.4.0 is released
+    requiresDevelopmentVersion("micronaut-core", "claude/typescript-spike-tsc-api")
 }
