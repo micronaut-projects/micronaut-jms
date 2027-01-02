@@ -1,0 +1,9 @@
+A listener method can return a `CompletionStage`, such as a `CompletableFuture`. It is waited for on the thread that delivers the message, as if the method blocked:
+
+* The <<successHandlers, success handlers>> run, and a transacted session is committed or the message acknowledged, once the stage is complete.
+* A stage that fails is handled by the <<errorHandlers, error handlers>>, as an exception that the method throws.
+* The next message of the consumer is handled after that. To handle messages at the same time, set `consumers` (see <<listenerConcurrency, Listener Concurrency and Transacted Sends>>).
+
+The thread is held meanwhile, because a JMS session can be used by only one thread at a time. So don't use a `Session` parameter on other threads while the stage is not complete. A stage that never completes stops the consumer, so give it a timeout, for example with `CompletableFuture.orTimeout`.
+
+To go on without waiting, return `void`. Other return types, such as a Reactive Streams `Publisher`, are ignored, and a publisher is not subscribed to.
