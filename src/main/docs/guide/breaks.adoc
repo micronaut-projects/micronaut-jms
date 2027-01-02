@@ -1,3 +1,7 @@
+== 5.3.0
+
+A `@Queue` or `@Topic` listener method that returns a `CompletionStage` is now waited for. The success and error handlers run once the stage is complete, and the next message is handled after that. Before, the stage was ignored and its failure lost. A method that shouldn't be waited for has to return `void`. See <<asyncListeners, Asynchronous Listener Methods>>.
+
 == 5.0.0
 
 The way of configuring unsupported brokers has changed. See the <<customizing, Customizing Brokers>> section.

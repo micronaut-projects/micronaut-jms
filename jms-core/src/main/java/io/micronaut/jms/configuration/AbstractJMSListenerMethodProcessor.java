@@ -156,7 +156,7 @@ public abstract class AbstractJMSListenerMethodProcessor<T extends Annotation>
             return message -> {
                 DefaultExecutableBinder<Message> binder = new DefaultExecutableBinder<>();
                 BoundExecutable boundExecutable = binder.bind(method, binderRegistry, message);
-                boundExecutable.invoke(bean);
+                ListenerResults.await(boundExecutable.invoke(bean));
             };
         }
         return new SessionAwareMessageListener() {
@@ -168,7 +168,7 @@ public abstract class AbstractJMSListenerMethodProcessor<T extends Annotation>
                 }
                 DefaultExecutableBinder<Message> binder = new DefaultExecutableBinder<>(preBound);
                 BoundExecutable boundExecutable = binder.bind(method, binderRegistry, message);
-                boundExecutable.invoke(bean);
+                ListenerResults.await(boundExecutable.invoke(bean));
             }
 
             @Override
