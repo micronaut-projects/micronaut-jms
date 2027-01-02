@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.lang.reflect.Proxy;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -31,6 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -99,15 +101,25 @@ class AsyncListenerTest {
     }
 
     @Test
-    void anInterruptedWaitIsAnErrorAndKeepsTheThreadInterrupted() {
-        Thread.currentThread().interrupt();
+    void anInterruptedWaitIsAnErrorAndKeepsTheThreadInterrupted() throws InterruptedException {
+        AtomicBoolean interrupted = new AtomicBoolean();
+        Thread delivery = Thread.ofPlatform().start(() -> {
+            broker.deliver("plain");
+            interrupted.set(Thread.currentThread().isInterrupted());
+        });
+        try {
+            assertTrue(listener.called.await(10, TimeUnit.SECONDS));
 
-        broker.deliver("plain");
+            delivery.interrupt();
 
-        assertTrue(Thread.interrupted());
-        assertEquals(1, handler.errors.size());
-        assertInstanceOf(MessageListenerException.class, handler.errors.get(0));
-        assertEquals(List.of(), handler.successes);
+            assertTrue(delivery.join(Duration.ofSeconds(10)));
+            assertTrue(interrupted.get());
+            assertEquals(1, handler.errors.size());
+            assertInstanceOf(MessageListenerException.class, handler.errors.get(0));
+            assertEquals(List.of(), handler.successes);
+        } finally {
+            listener.stage.complete(null);
+        }
     }
 
     private Thread deliver(String queue) {

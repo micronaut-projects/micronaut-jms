@@ -88,7 +88,8 @@ public @interface Topic {
      * Whether the session is transacted. The broker must support transacted sessions.
      * <p>
      * On a listener, message receipt is transacted: the session is committed once the method returns and rolled
-     * back if it fails. On a producer method, each message is sent on a transacted session of its own, committed
+     * back if it fails. If the method returns a {@link java.util.concurrent.CompletionStage}, this happens once the
+     * stage is complete. On a producer method, each message is sent on a transacted session of its own, committed
      * after the send. That transaction is the producer's own: a producer method called from a transacted listener
      * does not join the listener's transaction, so its message is committed even if the listener's transaction is
      * rolled back. To send in the listener's transaction, send with the listener's {@link jakarta.jms.Session}.
